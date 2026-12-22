@@ -832,6 +832,17 @@ impl FoveaKv {
         buf.truncate(len);
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
+
+    pub fn get_logits(&self) -> Result<Vec<f32>, FoveaKvError> {
+        let mut n = 0usize;
+        self.check(unsafe { sys::fovea_kv_get_logits(self.handle, ptr::null_mut(), 0, &mut n) })?;
+        let mut logits = vec![0.0f32; n];
+        self.check(unsafe {
+            sys::fovea_kv_get_logits(self.handle, logits.as_mut_ptr(), logits.len(), &mut n)
+        })?;
+        logits.truncate(n);
+        Ok(logits)
+    }
 }
 
 impl Drop for FoveaKv {

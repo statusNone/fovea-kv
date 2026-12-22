@@ -1134,6 +1134,7 @@ struct TapContext {
     bool bridge_pos_active = false;
     int32_t bridge_pos_val = 0;
     bool bridge_pos_applied = false;
+    const struct ggml_tensor *bridge_pos_last_src1 = nullptr;
     std::vector<PendingKShiftCancel> pending_k_shift_cancel;
     bool k_shift_applied = false;
     const struct ggml_tensor *k_shift_last_src1 = nullptr;
@@ -1315,15 +1316,28 @@ static bool aggregate_gaze_cells(
     for (uint32_t h = 0; h < n_head; ++h) {
         const float *row = weights_hm + static_cast<size_t>(h) * n_kv_stride;
         double hsum = 0.0, hpad = 0.0;
-        for (uint32_t k = 0; k < scan_end; ++k) {
-            const float wf = row[k];
-            if (!std::isfinite(wf)) { err = "non-finite attention weight"; return false; }
-            hsum += static_cast<double>(wf);
-        }
-        for (uint32_t k = scan_end; k < n_kv_stride; ++k) {
-            const float wf = row[k];
-            if (!std::isfinite(wf)) { err = "non-finite pad attention weight"; return false; }
-            hpad += static_cast<double>(wf);
+        if (kq_mask_row != nullptr) {
+            for (uint32_t k = 0; k < n_kv_stride; ++k) {
+                const float wf = row[k];
+                if (!std::isfinite(wf)) { err = "non-finite attention weight"; return false; }
+                const float mv = kq_mask_row[k];
+                if (!std::isfinite(mv) || mv < -1e9f) {
+                    hpad += static_cast<double>(wf);
+                } else {
+                    hsum += static_cast<double>(wf);
+                }
+            }
+        } else {
+            for (uint32_t k = 0; k < scan_end; ++k) {
+                const float wf = row[k];
+                if (!std::isfinite(wf)) { err = "non-finite attention weight"; return false; }
+                hsum += static_cast<double>(wf);
+            }
+            for (uint32_t k = scan_end; k < n_kv_stride; ++k) {
+                const float wf = row[k];
+                if (!std::isfinite(wf)) { err = "non-finite pad attention weight"; return false; }
+                hpad += static_cast<double>(wf);
+            }
         }
         if (!std::isfinite(hsum) || !std::isfinite(hpad)) { err = "non-finite attention sum"; return false; }
         const double herr = std::fabs(hsum - 1.0);
@@ -1367,19 +1381,29 @@ static bool aggregate_gaze_cells(
     return true;
 }
 
+static bool is_inp_pos_tensor(const char *name) noexcept {
+    if (!name) return false;
+    if (std::strcmp(name, "inp_pos") == 0) return true;
+    const char *p = std::strstr(name, "#inp_pos");
+    return p != nullptr && (p[8] == '\0' || p[8] == '#');
+}
+
 static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noexcept {
     auto *st = static_cast<TapContext *>(user_data);
     if (!st || !t) return false;
     try {
         if (ask) {
-            /* 1. Exact hollow-gap RoPE bridge: set inp_pos[0] = start_pos right before layer-0 RoPE */
-            if (st->bridge_pos_active && !st->bridge_pos_applied && t->op == GGML_OP_ROPE &&
-                t->src[1] != nullptr && std::strcmp(t->src[1]->name, "inp_pos") == 0) {
+            /* 1. Exact hollow-gap RoPE bridge: set inp_pos[0] = start_pos right before RoPE
+             *    (handles both CPU "inp_pos" and ggml_backend_sched copies like "CUDA0#inp_pos#0"). */
+            if (st->bridge_pos_active && t->op == GGML_OP_ROPE &&
+                t->src[1] != nullptr && is_inp_pos_tensor(t->src[1]->name) &&
+                t->src[1] != st->bridge_pos_last_src1) {
                 if (t->src[1]->type != GGML_TYPE_I32 || t->src[1]->ne[0] != 1) {
                     st->set_cb_error("unexpected inp_pos tensor in hollow-gap bridge");
                     return false;
                 }
                 ggml_backend_tensor_set(t->src[1], &st->bridge_pos_val, 0, sizeof(int32_t));
+                st->bridge_pos_last_src1 = t->src[1];
                 st->bridge_pos_applied = true;
             }
             /* 2. Cancel redundant K-shift on already-rotated bridged cell during build_graph_shift */
@@ -2021,7 +2045,10 @@ struct fovea_kv_handle {
         std::string &err
     ) {
         if (n_toks == 0u) return true;
-        tap.unified_pool_mode = !pool.empty();
+        /* Context always uses kv_unified=true and Shadow-Sequence Double Buffering (active_seq in {0, 1}),
+         * so active_seq physical KV cells may lie at non-contiguous columns >= cur_kv_active even when
+         * the Band-1 pool is empty (e.g. after a second fovea_kv_set_sinks_text). */
+        tap.unified_pool_mode = true;
         if (capture_wsig_mean) tap.reset_wsig_mean();
 
         size_t off = 0u;
@@ -2063,6 +2090,7 @@ struct fovea_kv_handle {
                 tap.bridge_pos_active = true;
                 tap.bridge_pos_val = static_cast<int32_t>(start_pos);
                 tap.bridge_pos_applied = false;
+                tap.bridge_pos_last_src1 = nullptr;
                 tap.k_shift_last_src1 = nullptr;
 
 #ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
@@ -2092,6 +2120,7 @@ struct fovea_kv_handle {
                 llama_batch_ext_free(batch);
 
                 tap.bridge_pos_active = false;
+                tap.bridge_pos_last_src1 = nullptr;
                 tap.capture_gaze = false;
                 tap.capture_wsig_last = false;
                 tap.capture_wsig_mean = false;

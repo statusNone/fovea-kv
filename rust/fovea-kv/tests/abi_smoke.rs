@@ -163,3 +163,75 @@ fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
     drop(kv);
     Ok(())
 }
+
+#[test]
+fn rust_v1_0_1_empty_pool_shadow_sinks_gaze_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let model = model_06b_path();
+    let mut cfg = Config::new(model.to_string_lossy().into_owned());
+    cfg.n_ctx = 1024;
+    cfg.band0_sink_cap = 256;
+    cfg.band1_pool_cap = 256;
+    cfg.band1_max_slots = 4;
+    cfg.band2_ring_cap = 512;
+    cfg.ngl = 0;
+    cfg.threads = 4;
+
+    let mut kv_seq = FoveaKv::open(&cfg)?;
+    let mut kv_fresh = FoveaKv::open(&cfg)?;
+    if kv_seq.model_info()?.open_nvidia_fds != 0 || kv_fresh.model_info()?.open_nvidia_fds != 0 {
+        return Err("GPU FD violation in CPU-only regression test".into());
+    }
+
+    let sink1 = "<|im_start|>system\nFirst system prompt with fourteen exact tokens.<|im_end|>\n";
+    let sink2 = "<|im_start|>system\nSecond distinct system prompt with extra words.<|im_end|>\n";
+    let prompt = "Hi";
+
+    // Two consecutive set_sinks_text() calls with empty Band-1 pool (slots_used == 0)
+    let _ = kv_seq.set_sinks_text(sink1)?;
+    let n2 = kv_seq.set_sinks_text(sink2)?;
+    let st = kv_seq.pool_stats()?;
+    if st.slots_used != 0 || st.band0_tokens != n2 {
+        return Err(format!("unexpected stats after empty-pool shadow sink update: {:?}", st).into());
+    }
+    let _ = kv_seq.stream_begin(prompt)?;
+    let lg_seq = kv_seq.get_logits()?;
+    let mut gcfg = GenConfig::default();
+    gcfg.max_tokens = 4;
+    gcfg.temperature = 0.0;
+    gcfg.capture_gaze = true;
+    gcfg.capture_wsig = true;
+    gcfg.capture_eplh = false;
+    let r_seq = kv_seq.stream_generate(&gcfg)?;
+    if (r_seq.gaze_mass_sum - 1.0).abs() > 1e-4 || r_seq.gaze_pad_mass.abs() > 1e-6 {
+        return Err(format!(
+            "attention conservation violated: sum={} pad={}",
+            r_seq.gaze_mass_sum, r_seq.gaze_pad_mass
+        )
+        .into());
+    }
+
+    let _ = kv_fresh.set_sinks_text(sink2)?;
+    let _ = kv_fresh.stream_begin(prompt)?;
+    let lg_fresh = kv_fresh.get_logits()?;
+    let r_fresh = kv_fresh.stream_generate(&gcfg)?;
+    if r_seq.text != r_fresh.text || r_seq.token_ids != r_fresh.token_ids {
+        return Err(format!(
+            "output mismatch vs fresh context: seq={:?} fresh={:?}",
+            r_seq.text, r_fresh.text
+        )
+        .into());
+    }
+    if lg_seq.len() != lg_fresh.len() {
+        return Err("vocab size mismatch".into());
+    }
+    let max_diff = lg_seq
+        .iter()
+        .zip(lg_fresh.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if !max_diff.is_finite() || max_diff != 0.0 {
+        return Err(format!("expected exact 0.0 logit parity, got max_diff={max_diff}").into());
+    }
+
+    Ok(())
+}

@@ -1237,6 +1237,161 @@ static ScenarioResult run_begin_peak_and_restore_fail_closed_scenario(const std:
     return sr;
 }
 
+/* S12: v1.0.1 Empty-Pool Shadow-Seq Consecutive set_sinks_text Parity + Populated-Pool Sink Change & Rollback.
+ * Verifies:
+ *   Part A: Two consecutive fovea_kv_set_sinks_text() calls with an empty Band-1 pool (slots_used == 0),
+ *           followed by stream_begin() + stream_generate(capture_gaze=true) -> OK, 0 conservation errors
+ *           (|mass_sum - 1.0| <= 1e-4, |pad_mass| <= 1e-6), and exact 0.000000000 logit parity against a
+ *           fresh context initialized directly with the second sink!
+ *   Part B: Changing sinks on a populated pool (slots_used > 0, mounted SHARP page) succeeds cleanly with
+ *           capture_gaze=true, and an injected remount failure during a subsequent sink change rolls back
+ *           atomically with 0 rollback heap allocs and exact 0.000000000 logit preservation. */
+static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(const std::string &model_path) {
+    ScenarioResult sr{};
+    sr.name = "S12_empty_pool_shadow_sinks_and_populated_sinks_parity";
+    sr.expected_rc = static_cast<int>(FOVEA_KV_ERR_INTERNAL);
+    clear_all_faults();
+    reset_telemetry();
+
+    auto open_ctx = [&](fovea_kv_t **out_h, uint32_t &out_vocab) -> bool {
+        fovea_kv_config_t cfg;
+        fovea_kv_config_default(&cfg);
+        cfg.model_path = model_path.c_str();
+        cfg.n_ctx = 1024u;
+        cfg.band0_sink_cap = 256u;
+        cfg.band1_pool_cap = 256u;
+        cfg.band1_max_slots = 4u;
+        cfg.band2_ring_cap = 512u;
+        cfg.n_ubatch = 64u;
+        cfg.ngl = 0;
+        cfg.threads = 4;
+        cfg.auto_evict_lru = false;
+        cfg.enable_taps = true;
+        char ebuf[512] = {0};
+        if (fovea_kv_open(&cfg, out_h, ebuf, sizeof(ebuf)) != FOVEA_KV_OK || !(*out_h)) return false;
+        fovea_kv_model_info_t mi{};
+        if (fovea_kv_model_info(*out_h, &mi) != FOVEA_KV_OK || mi.open_nvidia_fds != 0 || mi.vocab_size == 0u) {
+            fovea_kv_close(*out_h);
+            *out_h = nullptr;
+            return false;
+        }
+        out_vocab = mi.vocab_size;
+        return true;
+    };
+
+    fovea_kv_t *h_seq = nullptr;
+    fovea_kv_t *h_fresh = nullptr;
+    uint32_t vocab = 0u, v2 = 0u;
+    if (!open_ctx(&h_seq, vocab) || !open_ctx(&h_fresh, v2) || v2 != vocab) {
+        if (h_seq) fovea_kv_close(h_seq);
+        if (h_fresh) fovea_kv_close(h_fresh);
+        sr.detail = "open_ctx failed";
+        return sr;
+    }
+
+    const char *sink1 = "<|im_start|>system\nFirst system prompt with fourteen exact tokens.<|im_end|>\n";
+    const char *sink2 = "<|im_start|>system\nSecond distinct system prompt with extra words.<|im_end|>\n";
+    const char *sink3 = "<|im_start|>system\nThird updated system prompt on populated pool.<|im_end|>\n";
+    const char *sink4_fail = "<|im_start|>system\nFourth sink that must roll back cleanly.<|im_end|>\n";
+    const char *prompt = "Hi";
+
+    /* Part A: Empty Band-1 pool + two consecutive set_sinks_text -> shadow_seq Band-0 relocation */
+    uint32_t n1 = 0u, n2 = 0u, n2_fresh = 0u, kva_seq = 0u, kva_fresh = 0u;
+    fovea_kv_stats_t st_empty{};
+    fovea_kv_gen_cfg_t gcfg;
+    fovea_kv_gen_cfg_default(&gcfg);
+    gcfg.max_tokens = 4u;
+    gcfg.temperature = 0.0f;
+    gcfg.capture_gaze = true;
+    gcfg.capture_wsig = true;
+    gcfg.capture_eplh = false;
+
+    fovea_kv_gen_result_t g_seq{}, g_fresh{};
+    std::vector<float> lg_seq(vocab, 0.0f), lg_fresh(vocab, 0.0f);
+    size_t got = 0u;
+    double d_empty = -1.0;
+    size_t nf_empty = 0u;
+
+    const bool part_a_setup =
+        fovea_kv_set_sinks_text(h_seq, sink1, &n1) == FOVEA_KV_OK && n1 > 0u &&
+        fovea_kv_set_sinks_text(h_seq, sink2, &n2) == FOVEA_KV_OK && n2 > 0u &&
+        fovea_kv_pool_stats(h_seq, &st_empty) == FOVEA_KV_OK && st_empty.slots_used == 0u &&
+        fovea_kv_stream_begin(h_seq, prompt, &kva_seq) == FOVEA_KV_OK &&
+        fovea_kv_get_logits(h_seq, lg_seq.data(), vocab, &got) == FOVEA_KV_OK && got == vocab &&
+        fovea_kv_stream_generate(h_seq, &gcfg, &g_seq) == FOVEA_KV_OK &&
+        fovea_kv_set_sinks_text(h_fresh, sink2, &n2_fresh) == FOVEA_KV_OK && n2_fresh == n2 &&
+        fovea_kv_stream_begin(h_fresh, prompt, &kva_fresh) == FOVEA_KV_OK && kva_fresh == kva_seq &&
+        fovea_kv_get_logits(h_fresh, lg_fresh.data(), vocab, &got) == FOVEA_KV_OK && got == vocab &&
+        fovea_kv_stream_generate(h_fresh, &gcfg, &g_fresh) == FOVEA_KV_OK;
+
+    const bool part_a_gaze_ok =
+        part_a_setup &&
+        std::fabs(g_seq.gaze_mass_sum - 1.0) <= 1e-4 &&
+        std::fabs(g_seq.gaze_pad_mass) <= 1e-6 &&
+        g_seq.n_tokens == g_fresh.n_tokens &&
+        g_seq.text != nullptr && g_fresh.text != nullptr &&
+        std::strcmp(g_seq.text, g_fresh.text) == 0 &&
+        compare_logits_exact(lg_fresh, lg_seq, d_empty, nf_empty);
+
+    fovea_kv_gen_result_free(&g_seq);
+    fovea_kv_gen_result_free(&g_fresh);
+    fovea_kv_close(h_fresh);
+
+    /* Part B: Populated pool (slots_used > 0, mounted SHARP page) sink change + rollback preservation */
+    fovea_kv_page_meta_t pm{};
+    uint32_t n3 = 0u, n4 = 0u, kva_pop = 0u;
+    fovea_kv_stats_t st_pop_before{}, st_pop_after{};
+    std::vector<float> lg_pop_before(vocab, 0.0f), lg_pop_after(vocab, 0.0f);
+    fovea_kv_gen_result_t g_pop{};
+    double d_rb = -1.0;
+    size_t nf_rb = 0u;
+    bool part_b_ok = false;
+
+    if (part_a_gaze_ok &&
+        fovea_kv_stream_reset(h_seq) == FOVEA_KV_OK &&
+        fovea_kv_pool_encode_page(h_seq, "p_s12", "[Memory Page]\nKEY=COBALT-101\n", &pm) == FOVEA_KV_OK &&
+        fovea_kv_pool_set_state(h_seq, "p_s12", FOVEA_KV_PAGE_SHARP, 0) == FOVEA_KV_OK &&
+        fovea_kv_set_sinks_text(h_seq, sink3, &n3) == FOVEA_KV_OK && n3 > 0u &&
+        fovea_kv_stream_begin(h_seq, prompt, &kva_pop) == FOVEA_KV_OK &&
+        fovea_kv_stream_generate(h_seq, &gcfg, &g_pop) == FOVEA_KV_OK &&
+        std::fabs(g_pop.gaze_mass_sum - 1.0) <= 1e-4 &&
+        std::fabs(g_pop.gaze_pad_mass) <= 1e-6 &&
+        fovea_kv_pool_stats(h_seq, &st_pop_before) == FOVEA_KV_OK && st_pop_before.slots_used == 1u &&
+        fovea_kv_get_logits(h_seq, lg_pop_before.data(), vocab, &got) == FOVEA_KV_OK && got == vocab) {
+
+        reset_telemetry();
+        setenv("FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0", "1", 1);
+        const fovea_kv_status_t rc_fail = fovea_kv_set_sinks_text(h_seq, sink4_fail, &n4);
+        clear_all_faults();
+        sr.fault_rc = static_cast<int>(rc_fail);
+        sr.rollback_entered = g_fovea_fault_telemetry.rollback_entered;
+        sr.rollback_heap_allocs = g_fovea_fault_telemetry.rollback_heap_allocs;
+
+        const bool after_ok =
+            fovea_kv_pool_stats(h_seq, &st_pop_after) == FOVEA_KV_OK &&
+            st_pop_after.slots_used == st_pop_before.slots_used &&
+            st_pop_after.band0_tokens == st_pop_before.band0_tokens &&
+            st_pop_after.band1_mounted_tokens == st_pop_before.band1_mounted_tokens &&
+            st_pop_after.kv_active == st_pop_before.kv_active &&
+            fovea_kv_get_logits(h_seq, lg_pop_after.data(), vocab, &got) == FOVEA_KV_OK && got == vocab &&
+            compare_logits_exact(lg_pop_before, lg_pop_after, d_rb, nf_rb);
+
+        sr.slots_used = st_pop_after.slots_used;
+        sr.evictions_total = st_pop_after.evictions_total;
+        sr.band1_mounted_tokens = st_pop_after.band1_mounted_tokens;
+        part_b_ok = (rc_fail == FOVEA_KV_ERR_INTERNAL) && after_ok &&
+                    (sr.rollback_entered >= 1u) && (sr.rollback_heap_allocs == 0u);
+    }
+    fovea_kv_gen_result_free(&g_pop);
+    fovea_kv_close(h_seq);
+
+    sr.max_abs_logit_diff = (part_a_gaze_ok && part_b_ok) ? std::max(d_empty, d_rb) : -1.0;
+    sr.nonfinite = nf_empty + nf_rb;
+    sr.pass = part_a_gaze_ok && part_b_ok;
+    sr.detail = sr.pass ? "ok" : "empty-pool shadow-seq consecutive sinks or populated-pool rollback check failed";
+    return sr;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv) {
@@ -1287,6 +1442,7 @@ int main(int argc, char **argv) {
     results.push_back(run_serialized_backup_and_restore_scenario(model_path, ctrl_append_logits));
     results.push_back(run_append_capacity_and_midchunk_scenario(model_path));
     results.push_back(run_begin_peak_and_restore_fail_closed_scenario(model_path));
+    results.push_back(run_empty_pool_shadow_sinks_and_populated_sinks_scenario(model_path));
 
     const int nv_fds = count_open_nvidia_fds();
     int passed = 0;
