@@ -1,0 +1,28 @@
+# Build directories & compiled binaries
+build*/
+out/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.pc
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Rust build artifacts
+rust/fovea-kv/target/
+target/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local test receipts & temporary CKVP files
+artifacts/*.json
+*.ckvp
+*.tmp

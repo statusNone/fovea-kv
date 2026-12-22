@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: fovea-kv
+Description: Standalone Model-Agnostic C++20 + C11-ABI 3-Band KV-Cache Feed Driver
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lfovea_kv
+Cflags: -I${includedir}

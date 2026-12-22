@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: MIT
+# fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
+cmake_minimum_required(VERSION 3.20)
+project(fovea_kv VERSION 1.0.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(FOVEA_LLAMA_DIR "" CACHE PATH "Optional llama.cpp install prefix or build directory")
+option(FOVEA_KV_BUILD_FAULT_TEST "Build optional injected-OOM multi-victim rollback test binary" OFF)
+
+set(_FOVEA_LLAMA_ROOT "${FOVEA_LLAMA_DIR}")
+if(NOT _FOVEA_LLAMA_ROOT AND DEFINED ENV{FOVEA_LLAMA_DIR} AND NOT "$ENV{FOVEA_LLAMA_DIR}" STREQUAL "")
+    set(_FOVEA_LLAMA_ROOT "$ENV{FOVEA_LLAMA_DIR}")
+elseif(NOT _FOVEA_LLAMA_ROOT AND DEFINED ENV{LLAMA_CPP_DIR} AND NOT "$ENV{LLAMA_CPP_DIR}" STREQUAL "")
+    set(_FOVEA_LLAMA_ROOT "$ENV{LLAMA_CPP_DIR}")
+elseif(NOT _FOVEA_LLAMA_ROOT AND EXISTS "${CMAKE_SOURCE_DIR}/../llama.cpp")
+    set(_FOVEA_LLAMA_ROOT "${CMAKE_SOURCE_DIR}/../llama.cpp")
+endif()
+
+set(_FOVEA_LLAMA_LIB_HINTS "")
+set(_FOVEA_LLAMA_INC_HINTS "")
+if(_FOVEA_LLAMA_ROOT)
+    list(APPEND _FOVEA_LLAMA_LIB_HINTS
+        "${_FOVEA_LLAMA_ROOT}/lib"
+        "${_FOVEA_LLAMA_ROOT}/lib64"
+        "${_FOVEA_LLAMA_ROOT}/build/bin"
+        "${_FOVEA_LLAMA_ROOT}/build/src"
+        "${_FOVEA_LLAMA_ROOT}/build/ggml/src"
+        "${_FOVEA_LLAMA_ROOT}/bin"
+    )
+    list(APPEND _FOVEA_LLAMA_INC_HINTS
+        "${_FOVEA_LLAMA_ROOT}/include"
+        "${_FOVEA_LLAMA_ROOT}/ggml/include"
+    )
+endif()
+
+# Locate llama.cpp shared libraries and OpenSSL libcrypto (read-only)
+find_library(LLAMA_LIB NAMES llama HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
+find_library(GGML_LIB NAMES ggml HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
+find_library(GGML_BASE_LIB NAMES ggml-base HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
+find_library(CRYPTO_LIB NAMES crypto REQUIRED)
+find_path(LLAMA_INCLUDE_DIR NAMES llama.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
+find_path(GGML_INCLUDE_DIR NAMES ggml.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
+
+# Deterministic reproducible build flags (byte-identical rebuilds from ANY build dir)
+set(FOVEA_COMMON_FLAGS
+    -O3
+    -Wall
+    -Wextra
+    -Werror
+    -fno-ident
+    -fmacro-prefix-map=${CMAKE_SOURCE_DIR}=fovea-kv
+    -fdebug-prefix-map=${CMAKE_SOURCE_DIR}=fovea-kv
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=fovea-kv
+)
+
+set(FOVEA_LINK_FLAGS
+    -Wl,--build-id=none
+)
+
+# 1. Shared library exporting strictly the clean extern "C" ABI (include/fovea_kv.h)
+#    No build-tree RPATH embedded in libfovea_kv.so; zero fault-injection code compiled in.
+add_library(fovea_kv SHARED src/fovea_kv_core.cpp)
+target_include_directories(fovea_kv
+    PUBLIC  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
+)
+target_compile_definitions(fovea_kv PRIVATE FOVEA_KV_BUILD_SHARED)
+target_compile_options(fovea_kv PRIVATE
+    ${FOVEA_COMMON_FLAGS}
+    -fvisibility=hidden
+    -fvisibility-inlines-hidden
+    -frandom-seed=fovea_kv_core_v1
+)
+target_link_options(fovea_kv PRIVATE ${FOVEA_LINK_FLAGS})
+target_link_libraries(fovea_kv PRIVATE
+    ${LLAMA_LIB}
+    ${GGML_LIB}
+    ${GGML_BASE_LIB}
+    ${CRYPTO_LIB}
+    pthread
+    m
+)
+set_target_properties(fovea_kv PROPERTIES
+    OUTPUT_NAME "fovea_kv"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    SKIP_BUILD_RPATH ON
+)
+
+# 2. Thin line-delimited JSON-RPC stdio daemon built strictly on include/fovea_kv.h
+#    Relative $ORIGIN + $ORIGIN/../<libdir> RPATH (zero absolute build-dir leakage -> byte-identical out-of-tree!)
+add_executable(fovea-kv-daemon src/fovea_kv_daemon.cpp)
+target_include_directories(fovea-kv-daemon PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(fovea-kv-daemon PRIVATE
+    ${FOVEA_COMMON_FLAGS}
+    -frandom-seed=fovea_kv_daemon_v1
+)
+target_link_options(fovea-kv-daemon PRIVATE ${FOVEA_LINK_FLAGS})
+target_link_libraries(fovea-kv-daemon PRIVATE fovea_kv)
+set_target_properties(fovea-kv-daemon PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN:$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+)
+
+# 3. Standalone 12-part C++20 hardware/invariance/multi-model/fault-injection self-test binary
+add_executable(fovea_kv_selftest src/fovea_kv_selftest.cpp)
+target_include_directories(fovea_kv_selftest PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${LLAMA_INCLUDE_DIR}
+    ${GGML_INCLUDE_DIR}
+)
+target_compile_options(fovea_kv_selftest PRIVATE
+    ${FOVEA_COMMON_FLAGS}
+    -frandom-seed=fovea_kv_selftest_v1
+)
+target_link_options(fovea_kv_selftest PRIVATE ${FOVEA_LINK_FLAGS})
+target_link_libraries(fovea_kv_selftest PRIVATE fovea_kv ${LLAMA_LIB} m)
+set_target_properties(fovea_kv_selftest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN"
+)
+
+# 4. Optional isolated fault-injection multi-victim rollback test (OFF by default; never touches libfovea_kv.so!)
+if(FOVEA_KV_BUILD_FAULT_TEST)
+    add_executable(fovea_kv_rollback_test
+        src/fovea_kv_core.cpp
+        tests/fovea_kv_rollback_test.cpp
+    )
+    target_include_directories(fovea_kv_rollback_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${LLAMA_INCLUDE_DIR}
+        ${GGML_INCLUDE_DIR}
+    )
+    target_compile_definitions(fovea_kv_rollback_test PRIVATE
+        FOVEA_KV_ENABLE_FAULT_INJECTION=1
+    )
+    target_compile_options(fovea_kv_rollback_test PRIVATE
+        ${FOVEA_COMMON_FLAGS}
+        -frandom-seed=fovea_kv_rollback_test_v1
+    )
+    target_link_options(fovea_kv_rollback_test PRIVATE ${FOVEA_LINK_FLAGS})
+    target_link_libraries(fovea_kv_rollback_test PRIVATE
+        ${LLAMA_LIB}
+        ${GGML_LIB}
+        ${GGML_BASE_LIB}
+        ${CRYPTO_LIB}
+        pthread
+        m
+    )
+    set_target_properties(fovea_kv_rollback_test PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+endif()
+
+# Install rules & pkg-config metadata
+configure_file(
+    "${CMAKE_SOURCE_DIR}/cmake/fovea-kv.pc.in"
+    "${CMAKE_BINARY_DIR}/fovea-kv.pc"
+    @ONLY
+)
+
+install(TARGETS fovea_kv
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(TARGETS fovea-kv-daemon
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(FILES "${CMAKE_SOURCE_DIR}/include/fovea_kv.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+)
+install(FILES "${CMAKE_BINARY_DIR}/fovea-kv.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+)

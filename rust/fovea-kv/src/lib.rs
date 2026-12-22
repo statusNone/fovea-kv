@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: MIT
+//! Safe Rust wrapper directly over `include/fovea_kv.h` / `libfovea_kv.so` (ABI v1).
+//! Zero external crate dependencies, zero JSON overhead, RAII `Drop` handle cleanup.
+
+use std::ffi::{CStr, CString};
+use std::fmt;
+use std::os::raw::{c_char, c_int};
+use std::ptr;
+
+pub const FOVEA_KV_ABI_VERSION: u32 = 1;
+pub const FOVEA_KV_MAX_BOKEH_DELTA: i32 = 2048;
+pub const FOVEA_KV_SHA256_HEX_LEN: usize = 65;
+
+pub mod sys {
+    use std::os::raw::{c_char, c_double, c_float, c_int};
+
+    #[repr(C)]
+    pub struct fovea_kv_handle {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_config_t {
+        pub model_path: *const c_char,
+        pub eplh_path: *const c_char,
+        pub n_ctx: u32,
+        pub band0_sink_cap: u32,
+        pub band1_pool_cap: u32,
+        pub band1_max_slots: u32,
+        pub band2_ring_cap: u32,
+        pub n_ubatch: u32,
+        pub ngl: i32,
+        pub threads: i32,
+        pub gaze_layer: i32,
+        pub wsig_layer: i32,
+        pub auto_evict_lru: bool,
+        pub enable_taps: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Debug, Clone, Copy)]
+    pub struct fovea_kv_model_info_t {
+        pub n_layer: u32,
+        pub n_embd: u32,
+        pub n_head: u32,
+        pub n_head_kv: u32,
+        pub vocab_size: u32,
+        pub resolved_gaze_layer: u32,
+        pub resolved_wsig_layer: u32,
+        pub model_load_count: u32,
+        pub memory_can_shift: bool,
+        pub open_nvidia_fds: i32,
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_span_t {
+        pub label: *const c_char,
+        pub start: u32,
+        pub end: u32,
+        pub is_token_span: bool,
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_page_meta_t {
+        pub n_tokens: u32,
+        pub seq_id: i32,
+        pub mode: c_int,
+        pub rope_delta: i32,
+        pub pos_min: i32,
+        pub pos_max: i32,
+        pub wsig_dim: u32,
+        pub content_sha256: [c_char; super::FOVEA_KV_SHA256_HEX_LEN],
+    }
+
+    #[repr(C)]
+    #[derive(Default, Debug, Clone, Copy)]
+    pub struct fovea_kv_stats_t {
+        pub kv_active: u32,
+        pub logical_pos: u32,
+        pub band0_tokens: u32,
+        pub band1_mounted_tokens: u32,
+        pub band1_pinned_tokens: u32,
+        pub band1_pool_cap: u32,
+        pub hud_tokens: u32,
+        pub band2_tokens: u32,
+        pub slots_used: u32,
+        pub slots_max: u32,
+        pub evictions_total: u64,
+        pub last_mount_us: c_double,
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_gen_cfg_t {
+        pub max_tokens: u32,
+        pub temperature: c_float,
+        pub top_p: c_float,
+        pub seed: u64,
+        pub stop_seqs: *const *const c_char,
+        pub n_stop_seqs: usize,
+        pub capture_gaze: bool,
+        pub capture_wsig: bool,
+        pub capture_eplh: bool,
+        pub force_text: *const c_char,
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_gaze_entry_t {
+        pub label: *mut c_char,
+        pub raw_mass: c_double,
+        pub norm_mass: c_double,
+        pub n_tokens: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Debug, Clone, Copy)]
+    pub struct fovea_kv_eplh_t {
+        pub valid: bool,
+        pub p_gap: c_double,
+        pub p_lock: c_double,
+        pub p_epi: c_double,
+        pub p_skill: c_double,
+        pub p_none: c_double,
+        pub full_vocab_entropy: c_double,
+        pub top1_prob: c_double,
+        pub top2_margin: c_double,
+    }
+
+    #[repr(C)]
+    pub struct fovea_kv_gen_result_t {
+        pub text: *mut c_char,
+        pub text_len: usize,
+        pub token_ids: *mut i32,
+        pub n_tokens: usize,
+        pub stop_reason: c_int,
+        pub matched_stop: *mut c_char,
+        pub kv_active: u32,
+        pub logical_pos: u32,
+        pub hud_gaze: *mut fovea_kv_gaze_entry_t,
+        pub n_hud_gaze: usize,
+        pub page_gaze: *mut fovea_kv_gaze_entry_t,
+        pub n_page_gaze: usize,
+        pub gaze_mass_sum: c_double,
+        pub gaze_max_head_err: c_double,
+        pub gaze_pad_mass: c_double,
+        pub query_wsig: *mut c_float,
+        pub query_wsig_dim: usize,
+        pub eplh: fovea_kv_eplh_t,
+        pub elapsed_ms: c_double,
+    }
+
+    extern "C" {
+        pub fn fovea_kv_abi_version() -> u32;
+        pub fn fovea_kv_status_str(st: c_int) -> *const c_char;
+        pub fn fovea_kv_config_default(out: *mut fovea_kv_config_t);
+        pub fn fovea_kv_gen_cfg_default(out: *mut fovea_kv_gen_cfg_t);
+        pub fn fovea_kv_open(
+            cfg: *const fovea_kv_config_t,
+            out: *mut *mut fovea_kv_handle,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
+        pub fn fovea_kv_close(h: *mut fovea_kv_handle);
+        pub fn fovea_kv_last_error(h: *mut fovea_kv_handle) -> *const c_char;
+        pub fn fovea_kv_model_info(h: *mut fovea_kv_handle, out: *mut fovea_kv_model_info_t) -> c_int;
+        pub fn fovea_kv_set_sinks_text(
+            h: *mut fovea_kv_handle,
+            utf8_text: *const c_char,
+            out_n_tokens: *mut u32,
+        ) -> c_int;
+        pub fn fovea_kv_set_hud(
+            h: *mut fovea_kv_handle,
+            utf8_text: *const c_char,
+            spans: *const fovea_kv_span_t,
+            n_spans: usize,
+            out_n_tokens: *mut u32,
+        ) -> c_int;
+        pub fn fovea_kv_pool_encode_page(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            utf8_text: *const c_char,
+            out_meta: *mut fovea_kv_page_meta_t,
+        ) -> c_int;
+        pub fn fovea_kv_pool_get_wsig(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            out_vec: *mut c_float,
+            cap: usize,
+            out_dim: *mut usize,
+        ) -> c_int;
+        pub fn fovea_kv_pool_get_page_meta(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            out_meta: *mut fovea_kv_page_meta_t,
+        ) -> c_int;
+        pub fn fovea_kv_pool_set_state(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            mode: c_int,
+            rope_delta: i32,
+        ) -> c_int;
+        pub fn fovea_kv_pool_save_ckvp(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            path: *const c_char,
+        ) -> c_int;
+        pub fn fovea_kv_pool_load_ckvp(
+            h: *mut fovea_kv_handle,
+            page_id: *const c_char,
+            path: *const c_char,
+            out_meta: *mut fovea_kv_page_meta_t,
+        ) -> c_int;
+        pub fn fovea_kv_pool_evict(h: *mut fovea_kv_handle, page_id: *const c_char) -> c_int;
+        pub fn fovea_kv_pool_clear(h: *mut fovea_kv_handle) -> c_int;
+        pub fn fovea_kv_pool_stats(h: *mut fovea_kv_handle, out: *mut fovea_kv_stats_t) -> c_int;
+        pub fn fovea_kv_stream_begin(
+            h: *mut fovea_kv_handle,
+            prompt_utf8: *const c_char,
+            out_kv_active: *mut u32,
+        ) -> c_int;
+        pub fn fovea_kv_stream_append(
+            h: *mut fovea_kv_handle,
+            utf8_text: *const c_char,
+            out_n_tokens: *mut u32,
+            out_kv_active: *mut u32,
+        ) -> c_int;
+        pub fn fovea_kv_stream_generate(
+            h: *mut fovea_kv_handle,
+            cfg: *const fovea_kv_gen_cfg_t,
+            out: *mut fovea_kv_gen_result_t,
+        ) -> c_int;
+        pub fn fovea_kv_gen_result_free(res: *mut fovea_kv_gen_result_t);
+        pub fn fovea_kv_stream_evict_ring(
+            h: *mut fovea_kv_handle,
+            drop_n_tokens: u32,
+            out_dropped: *mut u32,
+            out_kv_active: *mut u32,
+        ) -> c_int;
+        pub fn fovea_kv_stream_reset(h: *mut fovea_kv_handle) -> c_int;
+        pub fn fovea_kv_lora_register(
+            h: *mut fovea_kv_handle,
+            slot_id: i32,
+            gguf_path: *const c_char,
+            min_layer: u32,
+        ) -> c_int;
+        pub fn fovea_kv_lora_set_active(
+            h: *mut fovea_kv_handle,
+            slot_id: i32,
+            scale: c_float,
+        ) -> c_int;
+        pub fn fovea_kv_tokenize(
+            h: *mut fovea_kv_handle,
+            utf8_text: *const c_char,
+            add_special: bool,
+            out_ids: *mut i32,
+            cap: usize,
+            out_n: *mut usize,
+        ) -> c_int;
+        pub fn fovea_kv_detokenize(
+            h: *mut fovea_kv_handle,
+            ids: *const i32,
+            n: usize,
+            out_utf8: *mut c_char,
+            cap: usize,
+            out_len: *mut usize,
+        ) -> c_int;
+        pub fn fovea_kv_get_logits(
+            h: *mut fovea_kv_handle,
+            out_logits: *mut c_float,
+            cap: usize,
+            out_n: *mut usize,
+        ) -> c_int;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Status {
+    Ok = 0,
+    InvalidArg = 1,
+    NotInitialized = 2,
+    NotFound = 3,
+    PoolFull = 4,
+    CtxFull = 5,
+    Io = 6,
+    Corrupt = 7,
+    NonFinite = 8,
+    LoraRejected = 9,
+    BufferTooSmall = 10,
+    Internal = 11,
+    Oom = 12,
+    RingFull = 13,
+}
+
+impl From<c_int> for Status {
+    fn from(code: c_int) -> Self {
+        match code {
+            0 => Status::Ok,
+            1 => Status::InvalidArg,
+            2 => Status::NotInitialized,
+            3 => Status::NotFound,
+            4 => Status::PoolFull,
+            5 => Status::CtxFull,
+            6 => Status::Io,
+            7 => Status::Corrupt,
+            8 => Status::NonFinite,
+            9 => Status::LoraRejected,
+            10 => Status::BufferTooSmall,
+            12 => Status::Oom,
+            13 => Status::RingFull,
+            _ => Status::Internal,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FoveaKvError {
+    pub status: Status,
+    pub message: String,
+}
+
+impl fmt::Display for FoveaKvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FoveaKvError({:?}): {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for FoveaKvError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum PageMode {
+    Inactive = 0,
+    Sharp = 1,
+    Bokeh = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    MaxTokens,
+    Eog,
+    StopSeq,
+    RingLimit,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub model_path: String,
+    pub eplh_path: Option<String>,
+    pub n_ctx: u32,
+    pub band0_sink_cap: u32,
+    pub band1_pool_cap: u32,
+    pub band1_max_slots: u32,
+    pub band2_ring_cap: u32,
+    pub n_ubatch: u32,
+    pub ngl: i32,
+    pub threads: i32,
+    pub gaze_layer: i32,
+    pub wsig_layer: i32,
+    pub auto_evict_lru: bool,
+    pub enable_taps: bool,
+}
+
+impl Config {
+    pub fn new(model_path: impl Into<String>) -> Self {
+        Self {
+            model_path: model_path.into(),
+            eplh_path: None,
+            n_ctx: 4096,
+            band0_sink_cap: 256,
+            band1_pool_cap: 2048,
+            band1_max_slots: 14,
+            band2_ring_cap: 1024,
+            n_ubatch: 256,
+            ngl: 0,
+            threads: 8,
+            gaze_layer: -1,
+            wsig_layer: -1,
+            auto_evict_lru: false,
+            enable_taps: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HudSpan {
+    pub label: String,
+    pub start: u32,
+    pub end: u32,
+    pub is_token_span: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PageMeta {
+    pub n_tokens: u32,
+    pub seq_id: i32,
+    pub mode: PageMode,
+    pub rope_delta: i32,
+    pub pos_min: i32,
+    pub pos_max: i32,
+    pub wsig_dim: u32,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GazeEntry {
+    pub label: String,
+    pub raw_mass: f64,
+    pub norm_mass: f64,
+    pub n_tokens: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenConfig {
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub stop_seqs: Vec<String>,
+    pub capture_gaze: bool,
+    pub capture_wsig: bool,
+    pub capture_eplh: bool,
+    pub force_text: Option<String>,
+}
+
+impl Default for GenConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 128,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 1337,
+            stop_seqs: Vec::new(),
+            capture_gaze: true,
+            capture_wsig: true,
+            capture_eplh: true,
+            force_text: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenResult {
+    pub text: String,
+    pub token_ids: Vec<i32>,
+    pub stop_reason: StopReason,
+    pub matched_stop: Option<String>,
+    pub kv_active: u32,
+    pub logical_pos: u32,
+    pub hud_gaze: Vec<GazeEntry>,
+    pub page_gaze: Vec<GazeEntry>,
+    pub gaze_mass_sum: f64,
+    pub gaze_max_head_err: f64,
+    pub gaze_pad_mass: f64,
+    pub query_wsig: Vec<f32>,
+    pub eplh: sys::fovea_kv_eplh_t,
+    pub elapsed_ms: f64,
+}
+
+pub type ModelInfo = sys::fovea_kv_model_info_t;
+pub type PoolStats = sys::fovea_kv_stats_t;
+
+fn to_cstring(s: &str) -> Result<CString, FoveaKvError> {
+    CString::new(s).map_err(|_| FoveaKvError {
+        status: Status::InvalidArg,
+        message: "interior NUL byte in string".to_string(),
+    })
+}
+
+fn page_meta_from_raw(raw: &sys::fovea_kv_page_meta_t) -> PageMeta {
+    let sha = unsafe { CStr::from_ptr(raw.content_sha256.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let mode = match raw.mode {
+        1 => PageMode::Sharp,
+        2 => PageMode::Bokeh,
+        _ => PageMode::Inactive,
+    };
+    PageMeta {
+        n_tokens: raw.n_tokens,
+        seq_id: raw.seq_id,
+        mode,
+        rope_delta: raw.rope_delta,
+        pos_min: raw.pos_min,
+        pos_max: raw.pos_max,
+        wsig_dim: raw.wsig_dim,
+        content_sha256: sha,
+    }
+}
+
+pub struct FoveaKv {
+    handle: *mut sys::fovea_kv_handle,
+}
+
+impl FoveaKv {
+    pub fn abi_version() -> u32 {
+        unsafe { sys::fovea_kv_abi_version() }
+    }
+
+    pub fn open(cfg: &Config) -> Result<Self, FoveaKvError> {
+        let model_c = to_cstring(&cfg.model_path)?;
+        let eplh_c = match &cfg.eplh_path {
+            Some(p) if !p.is_empty() => Some(to_cstring(p)?),
+            _ => None,
+        };
+        let mut raw = unsafe {
+            let mut c = std::mem::zeroed::<sys::fovea_kv_config_t>();
+            sys::fovea_kv_config_default(&mut c);
+            c
+        };
+        raw.model_path = model_c.as_ptr();
+        raw.eplh_path = eplh_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        raw.n_ctx = cfg.n_ctx;
+        raw.band0_sink_cap = cfg.band0_sink_cap;
+        raw.band1_pool_cap = cfg.band1_pool_cap;
+        raw.band1_max_slots = cfg.band1_max_slots;
+        raw.band2_ring_cap = cfg.band2_ring_cap;
+        raw.n_ubatch = cfg.n_ubatch;
+        raw.ngl = cfg.ngl;
+        raw.threads = cfg.threads;
+        raw.gaze_layer = cfg.gaze_layer;
+        raw.wsig_layer = cfg.wsig_layer;
+        raw.auto_evict_lru = cfg.auto_evict_lru;
+        raw.enable_taps = cfg.enable_taps;
+
+        let mut handle: *mut sys::fovea_kv_handle = ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe { sys::fovea_kv_open(&raw, &mut handle, err_buf.as_mut_ptr(), err_buf.len()) };
+        if rc != 0 || handle.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(FoveaKvError {
+                status: Status::from(rc),
+                message: msg,
+            });
+        }
+        Ok(Self { handle })
+    }
+
+    fn check(&self, rc: c_int) -> Result<(), FoveaKvError> {
+        if rc == 0 {
+            return Ok(());
+        }
+        let msg = unsafe {
+            let p = sys::fovea_kv_last_error(self.handle);
+            if p.is_null() {
+                "unknown error".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        Err(FoveaKvError {
+            status: Status::from(rc),
+            message: msg,
+        })
+    }
+
+    pub fn model_info(&self) -> Result<ModelInfo, FoveaKvError> {
+        let mut info = ModelInfo::default();
+        self.check(unsafe { sys::fovea_kv_model_info(self.handle, &mut info) })?;
+        Ok(info)
+    }
+
+    pub fn set_sinks_text(&mut self, text: &str) -> Result<u32, FoveaKvError> {
+        let c = to_cstring(text)?;
+        let mut n_tok = 0u32;
+        self.check(unsafe { sys::fovea_kv_set_sinks_text(self.handle, c.as_ptr(), &mut n_tok) })?;
+        Ok(n_tok)
+    }
+
+    pub fn set_hud(&mut self, text: &str, spans: &[HudSpan]) -> Result<u32, FoveaKvError> {
+        let text_c = to_cstring(text)?;
+        let label_cs: Vec<CString> = spans
+            .iter()
+            .map(|s| to_cstring(&s.label))
+            .collect::<Result<_, _>>()?;
+        let raw_spans: Vec<sys::fovea_kv_span_t> = spans
+            .iter()
+            .zip(label_cs.iter())
+            .map(|(s, lc)| sys::fovea_kv_span_t {
+                label: lc.as_ptr(),
+                start: s.start,
+                end: s.end,
+                is_token_span: s.is_token_span,
+            })
+            .collect();
+        let mut n_tok = 0u32;
+        let ptr = if raw_spans.is_empty() { ptr::null() } else { raw_spans.as_ptr() };
+        self.check(unsafe {
+            sys::fovea_kv_set_hud(self.handle, text_c.as_ptr(), ptr, raw_spans.len(), &mut n_tok)
+        })?;
+        Ok(n_tok)
+    }
+
+    pub fn pool_encode_page(&mut self, page_id: &str, text: &str) -> Result<PageMeta, FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        let txt_c = to_cstring(text)?;
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_page_meta_t>() };
+        self.check(unsafe {
+            sys::fovea_kv_pool_encode_page(self.handle, pid_c.as_ptr(), txt_c.as_ptr(), &mut raw)
+        })?;
+        Ok(page_meta_from_raw(&raw))
+    }
+
+    pub fn pool_get_wsig(&self, page_id: &str) -> Result<Vec<f32>, FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        let mut dim = 0usize;
+        self.check(unsafe {
+            sys::fovea_kv_pool_get_wsig(self.handle, pid_c.as_ptr(), ptr::null_mut(), 0, &mut dim)
+        })?;
+        let mut vec = vec![0.0f32; dim];
+        self.check(unsafe {
+            sys::fovea_kv_pool_get_wsig(self.handle, pid_c.as_ptr(), vec.as_mut_ptr(), vec.len(), &mut dim)
+        })?;
+        Ok(vec)
+    }
+
+    pub fn pool_get_page_meta(&self, page_id: &str) -> Result<PageMeta, FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_page_meta_t>() };
+        self.check(unsafe { sys::fovea_kv_pool_get_page_meta(self.handle, pid_c.as_ptr(), &mut raw) })?;
+        Ok(page_meta_from_raw(&raw))
+    }
+
+    pub fn pool_set_state(
+        &mut self,
+        page_id: &str,
+        mode: PageMode,
+        rope_delta: i32,
+    ) -> Result<PageMeta, FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        self.check(unsafe {
+            sys::fovea_kv_pool_set_state(self.handle, pid_c.as_ptr(), mode as c_int, rope_delta)
+        })?;
+        self.pool_get_page_meta(page_id)
+    }
+
+    pub fn pool_save_ckvp(&self, page_id: &str, path: &str) -> Result<(), FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        let path_c = to_cstring(path)?;
+        self.check(unsafe { sys::fovea_kv_pool_save_ckvp(self.handle, pid_c.as_ptr(), path_c.as_ptr()) })
+    }
+
+    pub fn pool_load_ckvp(&mut self, page_id: &str, path: &str) -> Result<PageMeta, FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        let path_c = to_cstring(path)?;
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_page_meta_t>() };
+        self.check(unsafe {
+            sys::fovea_kv_pool_load_ckvp(self.handle, pid_c.as_ptr(), path_c.as_ptr(), &mut raw)
+        })?;
+        Ok(page_meta_from_raw(&raw))
+    }
+
+    pub fn pool_evict(&mut self, page_id: &str) -> Result<(), FoveaKvError> {
+        let pid_c = to_cstring(page_id)?;
+        self.check(unsafe { sys::fovea_kv_pool_evict(self.handle, pid_c.as_ptr()) })
+    }
+
+    pub fn pool_clear(&mut self) -> Result<(), FoveaKvError> {
+        self.check(unsafe { sys::fovea_kv_pool_clear(self.handle) })
+    }
+
+    pub fn pool_stats(&self) -> Result<PoolStats, FoveaKvError> {
+        let mut st = PoolStats::default();
+        self.check(unsafe { sys::fovea_kv_pool_stats(self.handle, &mut st) })?;
+        Ok(st)
+    }
+
+    pub fn stream_begin(&mut self, prompt: &str) -> Result<u32, FoveaKvError> {
+        let c = to_cstring(prompt)?;
+        let mut kva = 0u32;
+        self.check(unsafe { sys::fovea_kv_stream_begin(self.handle, c.as_ptr(), &mut kva) })?;
+        Ok(kva)
+    }
+
+    pub fn stream_append(&mut self, text: &str) -> Result<(u32, u32), FoveaKvError> {
+        let c = to_cstring(text)?;
+        let mut nt = 0u32;
+        let mut kva = 0u32;
+        self.check(unsafe { sys::fovea_kv_stream_append(self.handle, c.as_ptr(), &mut nt, &mut kva) })?;
+        Ok((nt, kva))
+    }
+
+    pub fn stream_generate(&mut self, cfg: &GenConfig) -> Result<GenResult, FoveaKvError> {
+        let stop_cs: Vec<CString> = cfg
+            .stop_seqs
+            .iter()
+            .map(|s| to_cstring(s))
+            .collect::<Result<_, _>>()?;
+        let stop_ptrs: Vec<*const c_char> = stop_cs.iter().map(|s| s.as_ptr()).collect();
+        let force_c = match &cfg.force_text {
+            Some(s) if !s.is_empty() => Some(to_cstring(s)?),
+            _ => None,
+        };
+
+        let mut raw_cfg = unsafe {
+            let mut g = std::mem::zeroed::<sys::fovea_kv_gen_cfg_t>();
+            sys::fovea_kv_gen_cfg_default(&mut g);
+            g
+        };
+        raw_cfg.max_tokens = cfg.max_tokens;
+        raw_cfg.temperature = cfg.temperature;
+        raw_cfg.top_p = cfg.top_p;
+        raw_cfg.seed = cfg.seed;
+        raw_cfg.stop_seqs = if stop_ptrs.is_empty() { ptr::null() } else { stop_ptrs.as_ptr() };
+        raw_cfg.n_stop_seqs = stop_ptrs.len();
+        raw_cfg.capture_gaze = cfg.capture_gaze;
+        raw_cfg.capture_wsig = cfg.capture_wsig;
+        raw_cfg.capture_eplh = cfg.capture_eplh;
+        raw_cfg.force_text = force_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+
+        let mut raw_res = unsafe { std::mem::zeroed::<sys::fovea_kv_gen_result_t>() };
+        let rc = unsafe { sys::fovea_kv_stream_generate(self.handle, &raw_cfg, &mut raw_res) };
+        if rc != 0 {
+            return Err(self.check(rc).unwrap_err());
+        }
+
+        let res = unsafe {
+            let text = if raw_res.text.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw_res.text).to_string_lossy().into_owned()
+            };
+            let token_ids = if raw_res.token_ids.is_null() || raw_res.n_tokens == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(raw_res.token_ids, raw_res.n_tokens).to_vec()
+            };
+            let matched_stop = if raw_res.matched_stop.is_null() {
+                None
+            } else {
+                Some(CStr::from_ptr(raw_res.matched_stop).to_string_lossy().into_owned())
+            };
+            let stop_reason = match raw_res.stop_reason {
+                1 => StopReason::Eog,
+                2 => StopReason::StopSeq,
+                3 => StopReason::RingLimit,
+                _ => StopReason::MaxTokens,
+            };
+            let convert_gaze = |ptr_g: *mut sys::fovea_kv_gaze_entry_t, n: usize| -> Vec<GazeEntry> {
+                if ptr_g.is_null() || n == 0 {
+                    return Vec::new();
+                }
+                std::slice::from_raw_parts(ptr_g, n)
+                    .iter()
+                    .map(|e| GazeEntry {
+                        label: if e.label.is_null() {
+                            String::new()
+                        } else {
+                            CStr::from_ptr(e.label).to_string_lossy().into_owned()
+                        },
+                        raw_mass: e.raw_mass,
+                        norm_mass: e.norm_mass,
+                        n_tokens: e.n_tokens,
+                    })
+                    .collect()
+            };
+            let hud_gaze = convert_gaze(raw_res.hud_gaze, raw_res.n_hud_gaze);
+            let page_gaze = convert_gaze(raw_res.page_gaze, raw_res.n_page_gaze);
+            let query_wsig = if raw_res.query_wsig.is_null() || raw_res.query_wsig_dim == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(raw_res.query_wsig, raw_res.query_wsig_dim).to_vec()
+            };
+            let out = GenResult {
+                text,
+                token_ids,
+                stop_reason,
+                matched_stop,
+                kv_active: raw_res.kv_active,
+                logical_pos: raw_res.logical_pos,
+                hud_gaze,
+                page_gaze,
+                gaze_mass_sum: raw_res.gaze_mass_sum,
+                gaze_max_head_err: raw_res.gaze_max_head_err,
+                gaze_pad_mass: raw_res.gaze_pad_mass,
+                query_wsig,
+                eplh: raw_res.eplh,
+                elapsed_ms: raw_res.elapsed_ms,
+            };
+            sys::fovea_kv_gen_result_free(&mut raw_res);
+            out
+        };
+        Ok(res)
+    }
+
+    pub fn stream_evict_ring(&mut self, drop_n_tokens: u32) -> Result<(u32, u32), FoveaKvError> {
+        let mut dropped = 0u32;
+        let mut kva = 0u32;
+        self.check(unsafe {
+            sys::fovea_kv_stream_evict_ring(self.handle, drop_n_tokens, &mut dropped, &mut kva)
+        })?;
+        Ok((dropped, kva))
+    }
+
+    pub fn stream_reset(&mut self) -> Result<(), FoveaKvError> {
+        self.check(unsafe { sys::fovea_kv_stream_reset(self.handle) })
+    }
+
+    pub fn lora_register(&mut self, slot_id: i32, gguf_path: &str, min_layer: u32) -> Result<(), FoveaKvError> {
+        let p = to_cstring(gguf_path)?;
+        self.check(unsafe { sys::fovea_kv_lora_register(self.handle, slot_id, p.as_ptr(), min_layer) })
+    }
+
+    pub fn lora_set_active(&mut self, slot_id: i32, scale: f32) -> Result<(), FoveaKvError> {
+        self.check(unsafe { sys::fovea_kv_lora_set_active(self.handle, slot_id, scale) })
+    }
+
+    pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>, FoveaKvError> {
+        let c = to_cstring(text)?;
+        let mut n = 0usize;
+        self.check(unsafe {
+            sys::fovea_kv_tokenize(self.handle, c.as_ptr(), add_special, ptr::null_mut(), 0, &mut n)
+        })?;
+        let mut ids = vec![0i32; n];
+        self.check(unsafe {
+            sys::fovea_kv_tokenize(self.handle, c.as_ptr(), add_special, ids.as_mut_ptr(), ids.len(), &mut n)
+        })?;
+        Ok(ids)
+    }
+
+    pub fn detokenize(&self, ids: &[i32]) -> Result<String, FoveaKvError> {
+        let mut len = 0usize;
+        let p = if ids.is_empty() { ptr::null() } else { ids.as_ptr() };
+        self.check(unsafe {
+            sys::fovea_kv_detokenize(self.handle, p, ids.len(), ptr::null_mut(), 0, &mut len)
+        })?;
+        let mut buf = vec![0u8; len + 1];
+        self.check(unsafe {
+            sys::fovea_kv_detokenize(self.handle, p, ids.len(), buf.as_mut_ptr() as *mut c_char, buf.len(), &mut len)
+        })?;
+        buf.truncate(len);
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+impl Drop for FoveaKv {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sys::fovea_kv_close(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
