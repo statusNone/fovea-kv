@@ -447,9 +447,10 @@ static bool validate_page_id(const char *page_id, const char *&out_reason) noexc
     return true;
 }
 
-static bool read_file_strict(const std::string &path, size_t max_bytes, std::vector<uint8_t> &out, std::string &err) {
+static bool read_file_strict(const std::string &path, size_t max_bytes, std::vector<uint8_t> &out,
+                             std::string &err, int extra_flags = 0) {
     out.clear();
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | extra_flags);
     if (fd < 0) {
         err = "open(" + path + ") failed: " + std::strerror(errno);
         return false;
@@ -3153,7 +3154,7 @@ struct fovea_kv_handle {
 
 bool read_profile_bytes(const char *path, std::vector<uint8_t> &data) {
     std::string error;
-    return read_file_strict(path, FOVEA_KV_PROFILE_CAP - 1, data, error);
+    return read_file_strict(path, FOVEA_KV_PROFILE_CAP - 1, data, error, O_NOFOLLOW);
 }
 
 bool model_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uint64_t &fsz,

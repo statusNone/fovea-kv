@@ -38,9 +38,9 @@ A single unified KV context (`n_ctx`) is allocated once at `fovea_kv_open` and p
 ### Prerequisites
 
 - C++20 compiler (`g++` or `clang++`) and C11 compiler
-- CMake `>= 3.20`
+- CMake `>= 3.20` and `pkg-config`
 - `llama.cpp` shared libraries and headers (`libllama`, `libggml`, `libggml-base`, `llama.h`, `ggml.h`)
-- OpenSSL `libcrypto` and Jansson `>= 2.10` (including development headers)
+- OpenSSL `libcrypto` and Jansson `>= 2.10` (including development headers and `jansson.pc`)
 
 ### Build
 
@@ -109,14 +109,23 @@ The default filename is `<gguf_sha256>.fovea.json` using the full file digest. U
 ### Reading the five measurements
 
 1. Architecture checks exclude sliding-window, hybrid, recurrent and non-shiftable models. Two single-token probes compare SHARP and a 16-position BOKEH gap against independent llama.cpp contexts. The reference advances cached position metadata while keeping the key at zero. Maximum absolute logit error must be below 0.01. Across all probes and layers the per-head mass error, mean mass error and padding mass must stay within `1e-6`.
-2. `per_layer_gaze` is attention to a synthetic box code between two neutral pages at the last token of the query. The first maximum gives `peak_gaze_layer`. Divide by `n_layer` for `peak_gaze_depth`.
-3. `per_layer_wsig_margin` contains the mean difference between cosine similarity to a paraphrase and to unrelated pages. The probe uses eight pairs and standardizes each coordinate of the token-mean signatures across the 16 pages. Candidates span 40–80% depth inclusive. Other indices are JSON null. The first positive maximum gives `peak_wsig_layer`.
+2. `per_layer_gaze` is a signed attention margin. Two paraphrased questions ask for the color assigned to box B. The target and two unrelated pages rotate through all three slots. Each query starts with a fresh stream. At the final prompt token, subtract the stronger distractor’s attention mass from the target’s mass, then average over the six trials. A negative score favors a distractor. A layer scores zero if total Band-1 mass falls below 10% in any trial. The first positive maximum gives `peak_gaze_layer`. Calibration fails if no layer has a positive score. Divide the selected index by `n_layer` for `peak_gaze_depth`.
+3. `per_layer_wsig_margin` contains the mean difference between cosine similarity to a paraphrase and to unrelated pages. The probe uses eight pairs and standardizes each coordinate of the token-mean signatures across the 16 pages. Candidates span 40–85% depth inclusive, rounded inward. The last layer is excluded because it may lack full token rows. The lower bound is clamped to the upper bound for small models, so a four-layer model uses L2 alone. Other indices are JSON null. The first positive maximum gives `peak_wsig_layer`.
 4. `bokeh_sweep` records foreground and background mass, log mass ratio, and the probability of the first correct answer token for gaps 0, 256, 512, 1024 and 2048. The probe respects the training context, a 4096-position budget, and a conservative gap ceiling of the RoPE base (default 10000 if unspecified). The recommendation maximizes log contrast while retaining at least 80% of baseline probability. Zero means keep the page SHARP. This short recall check cannot establish long-context quality.
 5. `slot_primacy_bias` averages the normalized shares of three identical neutral slots across question and instruction prompts. Subtract it from **slot-normalized** attention in the same order. The two raw mass arrays are also available.
 
-The peaks are probe-specific. For example, in six-thread CPU runs Qwen3-0.6B Q8_0 (28 layers) selected gaze L13, signature L22 and gap 512. Qwen3-4B-Instruct-2507 Q6_K (36 layers) selected L13, L24 and gap 1024. The smaller model's signature margin peaked at the upper edge of the sweep. The original automatic layer defaults remain available when no profile is loaded.
+The six-thread CPU runs below illustrate how the peaks vary by model. Both signature peaks fall at the upper edge of the current search window. The gaze margins compare layers on the same six retrieval trials.
+
+| Model | Layers | L13 margin | Peak gaze | Peak margin | Peak signature | Gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B Q8_0 | 28 | 0.01882 | L26 | 0.04772 | L23 | 256 |
+| Qwen3-4B-Instruct-2507 Q6_K | 36 | 0.00820 | L24 | 0.08383 | L30 | 1024 |
 
 ### Applying a profile
+
+Regenerate any earlier raw-attention profiles. The loader requires `gaze_metric` to be `rotated_target_minus_max` and checks the widened signature window. The filename still depends only on the GGUF digest. Automatic layer defaults remain unchanged when no profile is loaded.
+
+Use a regular file for the profile. The loader rejects a symbolic link in the final path component (`O_NOFOLLOW`). This restriction applies to the profile path only, so GGUF paths can still use symlinks.
 
 `fovea_kv_calibrate(model_path, threads, report, FOVEA_KV_PROFILE_CAP)` produces the JSON in a caller-owned buffer. The loader validates schema, finite values, layer and context bounds, gate results, curves and chosen maxima before changing either layer. Strict mode rereads the entire GGUF and compares its SHA-256. Without strict mode the caller is responsible for matching the model. The file digest identifies the model and does not authenticate the profile.
 
@@ -135,7 +144,7 @@ if (fovea_kv_load_profile("model.fovea.json", true, &cfg, &delta) != FOVEA_KV_OK
 
 Rust's `let delta = cfg.load_profile(path, true)?;` applies both layers before `FoveaKv::open`. Python's `load_profile(path, model_path=model, strict_hash=True)` returns a `Calibration` with all three values. Alternatively, open `FoveaKVDirect(model, profile=path, strict_hash=True)` and use `kv.bokeh_delta`.
 
-Run `ctest --test-dir build --output-on-failure` for native loader tests. Run `FOVEA_KV_TEST_MODEL=/path/to/model.gguf python3 python/test_profile.py` to check the Python binding, repeatability and live profile application.
+Run `ctest --test-dir build --output-on-failure` for native loader tests. Run `FOVEA_KV_TEST_MODEL=/path/to/model.gguf python3 python/test_profile.py` to check the Python binding, repeatability and live profile application. The test independently reconstructs the peak gaze margin with the single-layer API.
 
 ---
 

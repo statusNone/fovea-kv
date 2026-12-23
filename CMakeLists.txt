@@ -46,8 +46,8 @@ endif()
 find_library(LLAMA_LIB NAMES llama HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
 find_library(GGML_LIB NAMES ggml HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
 find_library(GGML_BASE_LIB NAMES ggml-base HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
-find_library(JANSSON_LIB NAMES jansson REQUIRED)
-find_path(JANSSON_INCLUDE_DIR NAMES jansson.h REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JANSSON REQUIRED IMPORTED_TARGET jansson>=2.10)
 find_library(CRYPTO_LIB NAMES crypto REQUIRED)
 find_path(LLAMA_INCLUDE_DIR NAMES llama.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
 find_path(GGML_INCLUDE_DIR NAMES ggml.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
@@ -74,7 +74,7 @@ add_library(fovea_kv SHARED src/fovea_kv_core.cpp src/calibration.cpp)
 target_include_directories(fovea_kv
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    PRIVATE ${JANSSON_INCLUDE_DIR} ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
+    PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
 )
 target_compile_definitions(fovea_kv PRIVATE FOVEA_KV_BUILD_SHARED)
 target_compile_options(fovea_kv PRIVATE
@@ -89,7 +89,7 @@ target_link_libraries(fovea_kv PRIVATE
     ${GGML_LIB}
     ${GGML_BASE_LIB}
     ${CRYPTO_LIB}
-    ${JANSSON_LIB}
+    PkgConfig::JANSSON
     pthread
     m
 )
@@ -115,8 +115,8 @@ set_target_properties(fovea-kv-daemon PROPERTIES
 add_executable(fovea-calibrate src/fovea_calibrate.cpp)
 target_compile_options(fovea-calibrate PRIVATE ${FOVEA_COMMON_FLAGS} -frandom-seed=fovea_calibrate_v1)
 target_link_options(fovea-calibrate PRIVATE ${FOVEA_LINK_FLAGS})
-target_include_directories(fovea-calibrate PRIVATE ${JANSSON_INCLUDE_DIR})
-target_link_libraries(fovea-calibrate PRIVATE fovea_kv ${JANSSON_LIB})
+set_target_properties(fovea-calibrate PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_link_libraries(fovea-calibrate PRIVATE fovea_kv PkgConfig::JANSSON)
 
 # 3. Standalone 12-part C++20 hardware/invariance/multi-model/fault-injection self-test binary
 add_executable(fovea_kv_selftest src/fovea_kv_selftest.cpp)

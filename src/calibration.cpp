@@ -21,12 +21,19 @@ constexpr int shifts[] = {0, 256, 512, 1024, 2048};
 constexpr double tolerance = 1e-6;
 constexpr double min_retention = 0.8;
 
-int first_candidate(int n) {
-    return (2 * n + 4) / 5;
+constexpr char gaze_metric[] = "rotated_target_minus_max";
+constexpr double min_band1_mass = 0.10;
+
+// The final l_out can contain only selected output rows instead of the full page.
+constexpr int last_candidate(int n) {
+    return std::min(n - 2, (17 * n) / 20);
 }
-int last_candidate(int n) {
-    return 4 * n / 5;
+constexpr int first_candidate(int n) {
+    return std::min(last_candidate(n), (2 * n + 4) / 5);
 }
+static_assert(first_candidate(2) == 0 && last_candidate(2) == 0);
+static_assert(first_candidate(3) == 1 && last_candidate(3) == 1);
+static_assert(first_candidate(4) == 2 && last_candidate(4) == 2);
 int select_shift(json_t *rows, int context, double base, int tokens);
 
 void require(bool ok, const char *why) {
@@ -241,19 +248,43 @@ class Probes {
     }
 
     void needle() {
-        mount("other", "The table is made of wood.\n");
-        mount("target", "The code for box B is red.\n");
-        mount("other2", "The train leaves at noon.\n");
-        probe("The code for box B is", 3);
-        Curve gaze;
-        for (const auto &g : sweep.gaze)
-            gaze.push_back(g.page_raw[1]);
+        constexpr const char *pages[] = {
+            "The code for box B is red.\n", "The table is made of wood.\n", "The train leaves at noon.\n"
+        };
+        constexpr const char *queries[] = {
+            "What color is assigned to box B? Answer:", "Which color belongs to box B? Answer:"
+        };
+        constexpr size_t slots = std::size(pages);
+        static_assert(slots == 3);
+        Curve gaze(info.n_layer), minimum(info.n_layer, 1.0);
+        // Each page visits each position once. Always score the same target
+        // against the stronger distractor in the actual mounted order.
+        for (size_t target = 0; target < slots; ++target) {
+            for (size_t i = 0; i < slots; ++i)
+                mount(std::to_string(i).c_str(), pages[(i + slots - target) % slots]);
+            for (const auto *query : queries) {
+                // Release the previous prompt before decoding. Its cells would
+                // otherwise affect the placement of this independent trial.
+                check(fovea_kv_stream_reset(h));
+                probe(query, slots);
+                for (size_t layer = 0; layer < info.n_layer; ++layer) {
+                    const auto &mass = sweep.gaze[layer].page_raw;
+                    double total = std::accumulate(mass.begin(), mass.end(), 0.0);
+                    minimum[layer] = std::min(minimum[layer], total);
+                    double other = std::max(mass[(target + 1) % slots], mass[(target + 2) % slots]);
+                    gaze[layer] += mass[target] - other;
+                }
+            }
+            reset();
+        }
+        for (size_t i = 0; i < gaze.size(); ++i)
+            gaze[i] = minimum[i] < min_band1_mass ? 0 : gaze[i] / (slots * std::size(queries));
         peak = std::max_element(gaze.begin(), gaze.end()) - gaze.begin();
-        require(gaze[peak] > 0, "needle received no attention");
+        require(gaze[peak] > 0, "no discriminative needle attention");
+        set(report, "gaze_metric", json_string(gaze_metric));
         curve(report, "per_layer_gaze", gaze);
         set(report, "peak_gaze_layer", json_integer(peak));
         set(report, "peak_gaze_depth", json_real(double(peak) / info.n_layer));
-        reset();
     }
 
     void semantics() {
@@ -381,6 +412,7 @@ class Probes {
         Curve bias(3);
         for (auto [key, prompt] : {std::pair{"question_mass", "What is listed?"},
                                    std::pair{"instruction_mass", "List the items.\nAnswer:"}}) {
+            check(fovea_kv_stream_reset(h));
             probe(prompt, 3);
             const auto &mass = sweep.gaze[peak].page_raw;
             double total = std::accumulate(mass.begin(), mass.end(), 0.0);
@@ -428,6 +460,9 @@ fovea_kv_status_t fovea_kv_calibrate(const char *path, int32_t threads, char *ou
         cfg.model_path = path;
         cfg.threads = threads;
         cfg.ngl = 0;
+        // The normal page tap runs alongside the sweep. Avoid the final layer
+        // even on small models where automatic depth would round up to it.
+        cfg.wsig_layer = 0;
         cfg.n_ctx = 4096;
         cfg.band1_max_slots = 4;
         fovea_kv_t *raw = nullptr;
@@ -486,7 +521,7 @@ int peak_index(json_t *values, int n, bool semantic) {
             require(json_is_null(item), "unexpected candidate");
             continue;
         }
-        double value = semantic ? number(item, -2, 2) : number(item, 0, 1 + tolerance);
+        double value = semantic ? number(item, -2, 2) : number(item, -1 - tolerance, 1 + tolerance);
         if (value > best) {
             peak = i;
             best = value;
@@ -558,7 +593,7 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
                  json_decref);
     auto *obj = profile.get();
     if (!json_is_object(obj) || !json_is_true(json_object_get(obj, "compatible")) ||
-        string_field(obj, "schema") != schema)
+        string_field(obj, "schema") != schema || string_field(obj, "gaze_metric") != gaze_metric)
         return FOVEA_KV_ERR_CORRUPT;
     auto hash = string_field(obj, "gguf_sha256");
     constexpr char hex[] = "0123456789abcdef";

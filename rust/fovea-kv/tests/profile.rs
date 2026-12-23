@@ -9,7 +9,7 @@ fn profile_loader() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(error.status, Status::Corrupt);
     assert_eq!((cfg.gaze_layer, cfg.wsig_layer), (-1, -1));
     assert_eq!(cfg.load_profile(profile, false)?, 256);
-    assert_eq!((cfg.gaze_layer, cfg.wsig_layer), (1, 3));
+    assert_eq!((cfg.gaze_layer, cfg.wsig_layer), (1, 2));
     assert!(cfg.load_profile("bad\0path", false).is_err());
     Ok(())
 }
