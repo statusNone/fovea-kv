@@ -2,7 +2,7 @@
 /* fovea_kv_selftest.cpp — 12-Part Standalone CPU-Only Hardware/Invariance/Multi-Model/Fault-Injection Suite.
  *
  * Calls ONLY the public C ABI in include/fovea_kv.h (linking against libfovea_kv.so).
- * Strictly CPU-only (ngl=0, 0 NVIDIA FDs), RLIMIT_CORE=(0, 0), explicit error codes only.
+ * Strictly CPU-only (ngl=0, 0 NVIDIA FDs), explicit error codes only.
  *
  * Exit codes:
  *   0 — all 12 self-tests passed and receipt written cleanly
@@ -29,7 +29,6 @@
 #include <limits>
 #include <sstream>
 #include <string>
-#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -260,11 +259,6 @@ static double median_val(std::vector<double> v) {
 } /* anonymous namespace */
 
 int main(int argc, char **argv) {
-    struct rlimit rl{};
-    rl.rlim_cur = 0;
-    rl.rlim_max = 0;
-    (void)::setrlimit(RLIMIT_CORE, &rl);
-
     std::string model_4b;
     std::string model_06b;
     std::string eplh_path;

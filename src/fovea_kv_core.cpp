@@ -12,6 +12,7 @@
  */
 
 #include "fovea_kv.h"
+#include "calibration_internal.h"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -465,7 +466,8 @@ static bool read_file_strict(const std::string &path, size_t max_bytes, std::vec
         err = "file size out of bounds: " + path;
         return false;
     }
-    out.resize(static_cast<size_t>(fsz));
+    try { out.resize(static_cast<size_t>(fsz)); }
+    catch (...) { ::close(fd); throw; }
     size_t off = 0;
     while (off < out.size()) {
         const ssize_t n = ::read(fd, out.data() + off, out.size() - off);
@@ -545,7 +547,7 @@ static bool compute_model_content_fingerprint(
     uint32_t vocab_size,
     uint32_t wsig_layer,
     uint8_t out[32],
-    std::string &err
+    std::string &err, char *raw_sha = nullptr
 ) {
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) { err = "EVP_MD_CTX_new failed"; return false; }
@@ -608,93 +610,16 @@ static bool compute_model_content_fingerprint(
     }
 
     /* 4. Full-file streaming SHA-256 of the GGUF model file (cached in-process by canonical path + size + mtime) */
-    struct ModelFileHashEntry {
-        uint64_t size = 0u;
-        int64_t mtime_sec = 0;
-        int64_t mtime_nsec = 0;
-        std::array<uint8_t, 32> sha256{};
-    };
-    static std::mutex g_model_hash_mu;
-    static std::unordered_map<std::string, ModelFileHashEntry> g_model_hash_cache;
-
-    char canon_buf[4096];
-    const char *rp = ::realpath(model_path, canon_buf);
-    const std::string cache_key = (rp != nullptr) ? std::string(rp) : std::string(model_path);
-
-    const int fd = ::open(model_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
-        EVP_MD_CTX_free(ctx);
-        err = std::string("model fingerprint open failed: ") + std::strerror(errno);
-        return false;
-    }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        ::close(fd);
-        EVP_MD_CTX_free(ctx);
-        err = "model fingerprint fstat failed";
-        return false;
-    }
-    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
-    const int64_t mt_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
-    const int64_t mt_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
-
     std::array<uint8_t, 32> file_sha{};
-    bool cache_hit = false;
-    {
-        std::lock_guard<std::mutex> lk(g_model_hash_mu);
-        auto it = g_model_hash_cache.find(cache_key);
-        if (it != g_model_hash_cache.end() &&
-            it->second.size == fsz &&
-            it->second.mtime_sec == mt_sec &&
-            it->second.mtime_nsec == mt_nsec) {
-            file_sha = it->second.sha256;
-            cache_hit = true;
-        }
+    uint64_t fsz = 0;
+    bool hashed;
+    try { hashed = model_digest(model_path, file_sha, fsz, err, true); }
+    catch (...) { EVP_MD_CTX_free(ctx); throw; }
+    if (!hashed) {
+        EVP_MD_CTX_free(ctx);
+        return false;
     }
-
-    if (!cache_hit) {
-        EVP_MD_CTX *fctx = EVP_MD_CTX_new();
-        if (!fctx || EVP_DigestInit_ex(fctx, EVP_sha256(), nullptr) != 1) {
-            if (fctx) EVP_MD_CTX_free(fctx);
-            ::close(fd);
-            EVP_MD_CTX_free(ctx);
-            err = "model full-file SHA-256 init failed";
-            return false;
-        }
-        std::vector<uint8_t> buf(MODEL_FP_CHUNK_BYTES);
-        uint64_t total_read = 0u;
-        bool f_ok = true;
-        while (true) {
-            const ssize_t n = ::read(fd, buf.data(), buf.size());
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                f_ok = false;
-                break;
-            }
-            if (n == 0) break;
-            if (EVP_DigestUpdate(fctx, buf.data(), static_cast<size_t>(n)) != 1) {
-                f_ok = false;
-                break;
-            }
-            total_read += static_cast<uint64_t>(n);
-        }
-        unsigned int flen = 0u;
-        f_ok = f_ok && (total_read == fsz) &&
-               (EVP_DigestFinal_ex(fctx, file_sha.data(), &flen) == 1) && (flen == 32u);
-        EVP_MD_CTX_free(fctx);
-        if (!f_ok) {
-            ::close(fd);
-            EVP_MD_CTX_free(ctx);
-            err = "model full-file SHA-256 read/finalize failed";
-            return false;
-        }
-        {
-            std::lock_guard<std::mutex> lk(g_model_hash_mu);
-            g_model_hash_cache[cache_key] = ModelFileHashEntry{fsz, mt_sec, mt_nsec, file_sha};
-        }
-    }
-    ::close(fd);
-
+    if (raw_sha) hex_encode_fixed(file_sha.data(), 32, raw_sha, FOVEA_KV_SHA256_HEX_LEN);
     uint8_t sz_le[8];
     put_u64_le(sz_le, fsz);
     feed(sz_le, 8u);
@@ -1094,18 +1019,8 @@ static TokenByteSpans tokenize_with_utf8_spans(const llama_vocab *vocab, const s
 
 /* ---------------- Read-Only GGML Eval Tap (Model-Agnostic, Exception-Safe) ---------------- */
 
-struct GazeSnapshot {
-    std::vector<double> hud_raw;
-    std::vector<double> hud_norm;
-    std::vector<double> page_raw;
-    std::vector<double> page_norm;
-    double mass_sum = 0.0;
-    double max_head_err = 0.0;
-    double pad_mass = 0.0;
-    bool valid = false;
-};
-
 struct TapContext {
+    LayerSweep *sweep = nullptr;
     uint32_t n_layer = 0u;
     uint32_t n_q_heads = 0u;
     uint32_t n_embd = 0u;
@@ -1456,7 +1371,8 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
         uint32_t lid = 0;
         if ((st->capture_gaze || st->capture_kq_mask_l0) && parse_layer_suffix(t->name, "kq_soft_max-", lid)) {
             const bool want_mask_probe = (st->capture_kq_mask_l0 && !st->got_kq_mask_l0 && lid == 0u);
-            const bool want_gaze = (st->capture_gaze && lid == st->gaze_layer);
+            const bool sweep = st->sweep && lid < st->sweep->gaze.size();
+            const bool want_gaze = st->capture_gaze && (sweep || lid == st->gaze_layer);
             if (!want_mask_probe && !want_gaze) return false;
             if (ask) return true;
             if (t->type != GGML_TYPE_F32 || t->ne[0] <= 0 || t->ne[1] <= 0 ||
@@ -1470,6 +1386,10 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
             const float *mask_ptr = nullptr;
             if (t->src[1] != nullptr) {
                 (void)extract_kq_mask_row(t->src[1], ne0, ne1, st, mask_ptr);
+            }
+            if (sweep && !mask_ptr) {
+                st->set_cb_error("missing attention mask in calibration");
+                return true;
             }
             if (want_mask_probe) {
                 if (!mask_ptr) {
@@ -1521,6 +1441,7 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                     st->set_cb_error(aerr.c_str());
                     return true;
                 }
+                if (sweep) st->sweep->gaze[lid] = st->last_gaze;
             }
             return true;
         }
@@ -1528,7 +1449,8 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
         if ((st->capture_wsig_last || st->capture_wsig_mean || st->capture_eplh) &&
             parse_layer_suffix(t->name, "l_out-", lid)) {
             if (lid >= st->n_layer) return false;
-            const bool want_mean = (st->capture_wsig_mean && lid == st->wsig_layer);
+            const bool sweep = st->sweep && lid < st->sweep->sums.size();
+            const bool want_mean = st->capture_wsig_mean && (sweep || lid == st->wsig_layer);
             const bool want_wsig_last = (st->capture_wsig_last && lid == st->wsig_layer);
             const bool want_sem = (st->capture_eplh && lid == st->sem_layer);
             const bool want_fin = (st->capture_eplh && lid == st->final_layer);
@@ -1551,9 +1473,11 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                             st->set_cb_error("non-finite l_out mean at wsig_layer");
                             return true;
                         }
-                        st->wsig_mean_sum[d] += static_cast<double>(v);
+                        if (sweep) st->sweep->sums[lid][d] += v;
+                        if (lid == st->wsig_layer) st->wsig_mean_sum[d] += v;
                     }
-                    st->wsig_mean_count += 1u;
+                    if (sweep) ++st->sweep->counts[lid];
+                    if (lid == st->wsig_layer) ++st->wsig_mean_count;
                 }
             }
             if (want_wsig_last || want_sem || want_fin) {
@@ -1876,6 +1800,7 @@ struct fovea_kv_handle {
     uint32_t resolved_wsig_layer = 0u;
     uint32_t model_load_count = 0u;
     bool memory_can_shift = false;
+    char digest[FOVEA_KV_SHA256_HEX_LEN]{};
     uint8_t model_fingerprint[32] = {0};
 
     TapContext tap;
@@ -3226,8 +3151,116 @@ struct fovea_kv_handle {
         return FOVEA_KV_ERR_INTERNAL; \
     }
 
-/* ============================== Public C ABI ============================== */
+bool read_profile_bytes(const char *path, std::vector<uint8_t> &data) {
+    std::string error;
+    return read_file_strict(path, FOVEA_KV_PROFILE_CAP - 1, data, error);
+}
 
+bool model_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uint64_t &fsz,
+                  std::string &err, bool allow_cache) {
+    struct ModelFileHashEntry {
+        uint64_t size = 0u;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+        dev_t device{};
+        ino_t inode{};
+        timespec change{};
+        std::array<uint8_t, 32> sha256{};
+    };
+    static std::mutex g_model_hash_mu;
+    static std::unordered_map<std::string, ModelFileHashEntry> g_model_hash_cache;
+
+    char canon_buf[4096];
+    const char *rp = ::realpath(model_path, canon_buf);
+    const std::string cache_key = (rp != nullptr) ? std::string(rp) : std::string(model_path);
+
+    const int fd = ::open(model_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        err = std::string("model fingerprint open failed: ") + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        ::close(fd);
+        err = "model fingerprint fstat failed";
+        return false;
+    }
+    fsz = static_cast<uint64_t>(st.st_size);
+    const int64_t mt_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    const int64_t mt_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+
+    bool cache_hit = false;
+    if (allow_cache) {
+        std::lock_guard<std::mutex> lk(g_model_hash_mu);
+        auto it = g_model_hash_cache.find(cache_key);
+        if (it != g_model_hash_cache.end() &&
+            it->second.size == fsz &&
+            it->second.mtime_sec == mt_sec &&
+            it->second.mtime_nsec == mt_nsec &&
+            it->second.device == st.st_dev && it->second.inode == st.st_ino &&
+            it->second.change.tv_sec == st.st_ctim.tv_sec &&
+            it->second.change.tv_nsec == st.st_ctim.tv_nsec) {
+            file_sha = it->second.sha256;
+            cache_hit = true;
+        }
+    }
+
+    if (!cache_hit) {
+        std::vector<uint8_t> buf;
+        try { buf.resize(MODEL_FP_CHUNK_BYTES); }
+        catch (...) { ::close(fd); throw; }
+        EVP_MD_CTX *fctx = EVP_MD_CTX_new();
+        if (!fctx || EVP_DigestInit_ex(fctx, EVP_sha256(), nullptr) != 1) {
+            if (fctx) EVP_MD_CTX_free(fctx);
+            ::close(fd);
+            err = "model full-file SHA-256 init failed";
+            return false;
+        }
+        uint64_t total_read = 0u;
+        bool f_ok = true;
+        while (true) {
+            const ssize_t n = ::read(fd, buf.data(), buf.size());
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                f_ok = false;
+                break;
+            }
+            if (n == 0) break;
+            if (EVP_DigestUpdate(fctx, buf.data(), static_cast<size_t>(n)) != 1) {
+                f_ok = false;
+                break;
+            }
+            total_read += static_cast<uint64_t>(n);
+        }
+        unsigned int flen = 0u;
+        f_ok = f_ok && (total_read == fsz) &&
+               (EVP_DigestFinal_ex(fctx, file_sha.data(), &flen) == 1) && (flen == 32u);
+        EVP_MD_CTX_free(fctx);
+        if (!f_ok) {
+            ::close(fd);
+            err = "model full-file SHA-256 read/finalize failed";
+            return false;
+        }
+        ::close(fd);
+        if (allow_cache) {
+            std::lock_guard<std::mutex> lk(g_model_hash_mu);
+            g_model_hash_cache[cache_key] = ModelFileHashEntry{
+                fsz, mt_sec, mt_nsec, st.st_dev, st.st_ino, st.st_ctim, file_sha
+            };
+        }
+    } else {
+        ::close(fd);
+    }
+    return true;
+}
+
+llama_model *attach_sweep(fovea_kv_t *h, LayerSweep &sweep, std::string &digest) {
+    h->tap.sweep = &sweep;
+    digest = h->digest;
+    return h->model;
+}
+
+/* ============================== Public C ABI ============================== */
 extern "C" {
 
 FOVEA_KV_API uint32_t fovea_kv_abi_version(void) {
@@ -3373,7 +3406,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     if (!compute_model_content_fingerprint(cfg->model_path, h->model, h->vocab,
                                            h->n_layer, h->n_embd, h->n_head, h->n_head_kv,
                                            h->vocab_size, h->resolved_wsig_layer,
-                                           h->model_fingerprint, fp_err)) {
+                                           h->model_fingerprint, fp_err, h->digest)) {
         write_err_buf_cstr(err_buf, err_cap, fp_err.c_str());
         delete h;
         return FOVEA_KV_ERR_IO;
@@ -3418,7 +3451,11 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     }
     h->memory_can_shift = llama_memory_can_shift(llama_get_memory(h->ctx));
     if (!h->memory_can_shift) {
-        write_err_buf_cstr(err_buf, err_cap, "llama_memory_can_shift is false");
+        const char *reason = "llama_memory_can_shift is false";
+        if (llama_model_n_swa(h->model)) reason = "sliding-window attention cannot shift";
+        if (llama_model_is_recurrent(h->model) || llama_model_is_hybrid(h->model))
+            reason = "recurrent or hybrid layers cannot shift";
+        write_err_buf_cstr(err_buf, err_cap, reason);
         delete h;
         return FOVEA_KV_ERR_INTERNAL;
     }

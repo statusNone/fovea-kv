@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 1.0.1 LANGUAGES C CXX)
+project(fovea_kv VERSION 1.1.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
+set(CMAKE_SKIP_RPATH ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,6 +46,8 @@ endif()
 find_library(LLAMA_LIB NAMES llama HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
 find_library(GGML_LIB NAMES ggml HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
 find_library(GGML_BASE_LIB NAMES ggml-base HINTS ${_FOVEA_LLAMA_LIB_HINTS} REQUIRED)
+find_library(JANSSON_LIB NAMES jansson REQUIRED)
+find_path(JANSSON_INCLUDE_DIR NAMES jansson.h REQUIRED)
 find_library(CRYPTO_LIB NAMES crypto REQUIRED)
 find_path(LLAMA_INCLUDE_DIR NAMES llama.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
 find_path(GGML_INCLUDE_DIR NAMES ggml.h HINTS ${_FOVEA_LLAMA_INC_HINTS} REQUIRED)
@@ -67,11 +70,11 @@ set(FOVEA_LINK_FLAGS
 
 # 1. Shared library exporting strictly the clean extern "C" ABI (include/fovea_kv.h)
 #    No build-tree RPATH embedded in libfovea_kv.so; zero fault-injection code compiled in.
-add_library(fovea_kv SHARED src/fovea_kv_core.cpp)
+add_library(fovea_kv SHARED src/fovea_kv_core.cpp src/calibration.cpp)
 target_include_directories(fovea_kv
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-    PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
+    PRIVATE ${JANSSON_INCLUDE_DIR} ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
 )
 target_compile_definitions(fovea_kv PRIVATE FOVEA_KV_BUILD_SHARED)
 target_compile_options(fovea_kv PRIVATE
@@ -86,6 +89,7 @@ target_link_libraries(fovea_kv PRIVATE
     ${GGML_LIB}
     ${GGML_BASE_LIB}
     ${CRYPTO_LIB}
+    ${JANSSON_LIB}
     pthread
     m
 )
@@ -96,7 +100,6 @@ set_target_properties(fovea_kv PROPERTIES
 )
 
 # 2. Thin line-delimited JSON-RPC stdio daemon built strictly on include/fovea_kv.h
-#    Relative $ORIGIN + $ORIGIN/../<libdir> RPATH (zero absolute build-dir leakage -> byte-identical out-of-tree!)
 add_executable(fovea-kv-daemon src/fovea_kv_daemon.cpp)
 target_include_directories(fovea-kv-daemon PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_options(fovea-kv-daemon PRIVATE
@@ -107,9 +110,13 @@ target_link_options(fovea-kv-daemon PRIVATE ${FOVEA_LINK_FLAGS})
 target_link_libraries(fovea-kv-daemon PRIVATE fovea_kv)
 set_target_properties(fovea-kv-daemon PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    BUILD_WITH_INSTALL_RPATH ON
-    INSTALL_RPATH "$ORIGIN:$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
 )
+
+add_executable(fovea-calibrate src/fovea_calibrate.cpp)
+target_compile_options(fovea-calibrate PRIVATE ${FOVEA_COMMON_FLAGS} -frandom-seed=fovea_calibrate_v1)
+target_link_options(fovea-calibrate PRIVATE ${FOVEA_LINK_FLAGS})
+target_include_directories(fovea-calibrate PRIVATE ${JANSSON_INCLUDE_DIR})
+target_link_libraries(fovea-calibrate PRIVATE fovea_kv ${JANSSON_LIB})
 
 # 3. Standalone 12-part C++20 hardware/invariance/multi-model/fault-injection self-test binary
 add_executable(fovea_kv_selftest src/fovea_kv_selftest.cpp)
@@ -126,8 +133,6 @@ target_link_options(fovea_kv_selftest PRIVATE ${FOVEA_LINK_FLAGS})
 target_link_libraries(fovea_kv_selftest PRIVATE fovea_kv ${LLAMA_LIB} m)
 set_target_properties(fovea_kv_selftest PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    BUILD_WITH_INSTALL_RPATH ON
-    INSTALL_RPATH "$ORIGIN"
 )
 
 # 4. Optional isolated fault-injection multi-victim rollback test (OFF by default; never touches libfovea_kv.so!)
@@ -174,7 +179,7 @@ install(TARGETS fovea_kv
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
-install(TARGETS fovea-kv-daemon
+install(TARGETS fovea-kv-daemon fovea-calibrate
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(FILES "${CMAKE_SOURCE_DIR}/include/fovea_kv.h"
@@ -183,3 +188,13 @@ install(FILES "${CMAKE_SOURCE_DIR}/include/fovea_kv.h"
 install(FILES "${CMAKE_BINARY_DIR}/fovea-kv.pc"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(fovea_profile_test tests/profile_test.cpp)
+    target_compile_options(fovea_profile_test PRIVATE ${FOVEA_COMMON_FLAGS})
+    target_link_libraries(fovea_profile_test PRIVATE fovea_kv)
+    add_test(NAME profile COMMAND fovea_profile_test "${CMAKE_SOURCE_DIR}/tests/synthetic.fovea.json")
+    set_tests_properties(profile PROPERTIES ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+endif()

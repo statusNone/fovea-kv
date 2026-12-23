@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: MIT
+#include "calibration_internal.h"
+
+#include <jansson.h>
+#include <llama.h>
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace {
+using Json = std::unique_ptr<json_t, decltype(&json_decref)>;
+using Curve = std::vector<double>;
+constexpr char schema[] = "fovea_calibration_v1";
+constexpr int shifts[] = {0, 256, 512, 1024, 2048};
+constexpr double tolerance = 1e-6;
+constexpr double min_retention = 0.8;
+
+int first_candidate(int n) {
+    return (2 * n + 4) / 5;
+}
+int last_candidate(int n) {
+    return 4 * n / 5;
+}
+int select_shift(json_t *rows, int context, double base, int tokens);
+
+void require(bool ok, const char *why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+
+void set(json_t *obj, const char *key, json_t *value) {
+    if (json_object_set_new(obj, key, value))
+        throw std::bad_alloc();
+}
+
+void append(json_t *array, json_t *value) {
+    if (json_array_append_new(array, value))
+        throw std::bad_alloc();
+}
+
+void curve(json_t *obj, const char *name, const Curve &values) {
+    auto *array = json_array();
+    set(obj, name, array);
+    for (double v : values)
+        append(array, json_real(v));
+}
+
+std::string metadata(llama_model *model, const std::string &key) {
+    char value[256]{};
+    int n = llama_model_meta_val_str(model, key.c_str(), value, sizeof(value));
+    require(n < int(sizeof(value)), "oversized model metadata");
+    return n > 0 ? value : "";
+}
+
+double cosine(const Curve &a, const Curve &b) {
+    auto dot = [](const Curve &x, const Curve &y) {
+        return std::inner_product(x.begin(), x.end(), y.begin(), 0.0);
+    };
+    double result = dot(a, b) / std::sqrt(dot(a, a) * dot(b, b));
+    require(std::isfinite(result), "invalid signature");
+    return result;
+}
+
+// Independent reference: advance only the cached page's position metadata.
+// Suppress the K-shift graph's rotation so K stays at zero. The query is then
+// decoded normally at delta+1, with no input-position bridge or frequency rescaling.
+static bool hold_key(ggml_tensor *t, bool ask, void *data) noexcept {
+    if (ask && t->op == GGML_OP_ROPE && t->src[0] && t->src[1] &&
+        !std::strncmp(t->src[0]->name, "cache_k_l", 9) && t->src[1]->type == GGML_TYPE_I32) {
+        ggml_backend_tensor_memset(t->src[1], 0, 0, ggml_nbytes(t->src[1]));
+        *static_cast<bool *>(data) = true;
+    }
+    return false;
+}
+
+double reference_error(llama_model *model, int threads, llama_token page, llama_token query, int delta,
+                       const std::vector<float> &actual) {
+    bool held = false;
+    auto cp = llama_context_default_params();
+    cp.cb_eval = hold_key;
+    cp.cb_eval_user_data = &held;
+    cp.n_ctx = 256;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.n_threads = cp.n_threads_batch = threads;
+    cp.offload_kqv = cp.op_offload = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model, cp), llama_free);
+    require(bool(ctx), "cannot initialize parity reference");
+    for (llama_pos pos : {0, delta + 1}) {
+        if (pos && delta)
+            llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, 1, delta);
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
+            llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
+        require(bool(batch), "cannot allocate reference batch");
+        int i = llama_batch_ext_add_token(batch.get(), 0, pos ? query : page);
+        require(i >= 0 && llama_batch_ext_set_pos(batch.get(), i, &pos) &&
+                    llama_batch_ext_set_output_logits(batch.get(), i, pos > 0) &&
+                    llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                "reference decode failed");
+    }
+    require(!delta || held, "missing reference key shift");
+    const float *ref = llama_get_logits_ith(ctx.get(), -1);
+    require(ref, "missing reference logits");
+    double error = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        require(std::isfinite(ref[i]), "nonfinite reference logits");
+        error = std::max(error, std::abs(double(actual[i]) - ref[i]));
+    }
+    return error;
+}
+
+class Probes {
+    LayerSweep &sweep;
+    fovea_kv_t *h;
+    fovea_kv_model_info_t info{};
+    llama_model *model;
+    json_t *report;
+    double conservation = 0;
+    double base = 10000;
+    int context = 0;
+    size_t peak = 0;
+
+    void check(fovea_kv_status_t rc) {
+        if (rc != FOVEA_KV_OK)
+            throw std::runtime_error(fovea_kv_last_error(h));
+    }
+
+    void reset() {
+        check(fovea_kv_stream_reset(h));
+        check(fovea_kv_pool_clear(h));
+    }
+
+    std::vector<int32_t> tokens(const char *text) {
+        std::vector<int32_t> ids(128);
+        size_t count = 0;
+        check(fovea_kv_tokenize(h, text, false, ids.data(), ids.size(), &count));
+        require(count > 0, "empty probe tokenization");
+        ids.resize(count);
+        return ids;
+    }
+
+    void mount(const char *id, const char *text, int delta = 0) {
+        if (text)
+            check(fovea_kv_pool_encode_page(h, id, text, nullptr));
+        check(fovea_kv_pool_set_state(h, id, delta ? FOVEA_KV_PAGE_BOKEH : FOVEA_KV_PAGE_SHARP, delta));
+    }
+
+    void probe(const char *prompt, size_t slots) {
+        sweep.gaze.assign(info.n_layer, {});
+        check(fovea_kv_stream_begin(h, prompt, nullptr));
+        for (const auto &g : sweep.gaze) {
+            require(g.valid && g.page_raw.size() == slots, "missing layer attention");
+            conservation =
+                std::max({conservation, g.max_head_err, std::abs(g.mass_sum - 1), std::abs(g.pad_mass)});
+            require(conservation <= tolerance, "attention conservation exceeds 1e-6");
+        }
+    }
+
+    std::vector<float> logits() {
+        std::vector<float> values(info.vocab_size);
+        size_t n = 0;
+        check(fovea_kv_get_logits(h, values.data(), values.size(), &n));
+        require(n && n == values.size(), "missing logits");
+        for (float v : values)
+            require(std::isfinite(v), "nonfinite logits");
+        return values;
+    }
+
+    void architecture() {
+        require(!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model),
+                "recurrent or hybrid layers unsupported");
+        require(!llama_model_n_swa(model), "sliding-window attention unsupported");
+        auto rope = llama_model_rope_type(model);
+        require(info.memory_can_shift && (rope == LLAMA_ROPE_TYPE_NORM || rope == LLAMA_ROPE_TYPE_NEOX),
+                "requires shiftable one-dimensional RoPE");
+        int train = llama_model_n_ctx_train(model);
+        context = std::min(train, 4096);
+        auto arch = metadata(model, "general.architecture");
+        auto freq = metadata(model, arch + ".rope.freq_base");
+        if (!freq.empty()) {
+            auto end = freq.data() + freq.size();
+            auto parsed = std::from_chars(freq.data(), end, base);
+            require(parsed.ec == std::errc() && parsed.ptr == end, "invalid RoPE base");
+        }
+        auto scaling = metadata(model, arch + ".rope.scaling.type");
+        double scale = llama_model_rope_freq_scale_train(model);
+        require(!arch.empty() && base >= 1 && std::isfinite(base) && scale > 0 && std::isfinite(scale) &&
+                    context >= 256 && info.n_layer >= 2 && info.n_layer <= 4096 && info.n_head &&
+                    info.n_head_kv && info.n_embd,
+                "invalid architecture");
+        set(report, "architecture", json_string(arch.c_str()));
+        set(report, "n_layer", json_integer(info.n_layer));
+        set(report, "n_head", json_integer(info.n_head));
+        set(report, "n_head_kv", json_integer(info.n_head_kv));
+        set(report, "n_embd", json_integer(info.n_embd));
+        set(report, "n_ctx_train", json_integer(train));
+        set(report, "n_ctx", json_integer(context));
+        set(report, "rope_freq_base", json_real(base));
+        set(report, "rope_freq_scale", json_real(scale));
+        set(report, "rope_scaling", json_string(scaling.empty() ? "none" : scaling.c_str()));
+        set(report, "sliding_window", json_integer(0));
+        set(report, "recurrent", json_false());
+        set(report, "hybrid", json_false());
+    }
+
+    void parity(int threads) {
+        std::vector<const char *> words;
+        for (auto word : {"cat", "yes", "a", "b", "1", "2", ".", "?"}) {
+            if (tokens(word).size() == 1)
+                words.push_back(word);
+            if (words.size() == 2)
+                break;
+        }
+        require(words.size() == 2, "cannot form single-token parity probe");
+        std::vector<float> sharp;
+        for (int delta : {0, 16}) {
+            mount("page", words[0], delta);
+            probe(words[1], 1);
+            fovea_kv_stats_t stats{};
+            check(fovea_kv_pool_stats(h, &stats));
+            require(stats.logical_pos == unsigned(2 + delta) && stats.kv_active == 2,
+                    "incorrect hollow-gap positions");
+            auto actual = logits();
+            if (!delta)
+                sharp = actual;
+            else
+                require(actual != sharp, "hollow gap had no effect on logits");
+            double err =
+                reference_error(model, threads, tokens(words[0])[0], tokens(words[1])[0], delta, actual);
+            set(report, delta ? "bokeh16_logit_error" : "sharp_logit_error", json_real(err));
+            require(err < 0.01, "RoPE parity failed");
+            reset();
+        }
+    }
+
+    void needle() {
+        mount("other", "The table is made of wood.\n");
+        mount("target", "The code for box B is red.\n");
+        mount("other2", "The train leaves at noon.\n");
+        probe("The code for box B is", 3);
+        Curve gaze;
+        for (const auto &g : sweep.gaze)
+            gaze.push_back(g.page_raw[1]);
+        peak = std::max_element(gaze.begin(), gaze.end()) - gaze.begin();
+        require(gaze[peak] > 0, "needle received no attention");
+        curve(report, "per_layer_gaze", gaze);
+        set(report, "peak_gaze_layer", json_integer(peak));
+        set(report, "peak_gaze_depth", json_real(double(peak) / info.n_layer));
+        reset();
+    }
+
+    void semantics() {
+        // Each pair shares a concept. All other concepts provide matched negatives.
+        // Standardize each feature across the token-mean page signatures to keep
+        // large common residual components from dominating cosine similarity.
+        const char *pairs[][2] = {{"The physician treats sick patients.", "The doctor cares for patients."},
+                                  {"The train arrives at the station.", "The train reaches the platform."},
+                                  {"The rain soaked the garden.", "The garden got wet in a shower."},
+                                  {"The chef baked bread.", "The cook made a loaf of bread."},
+                                  {"The child plays the piano.", "The boy performs music on a piano."},
+                                  {"The ship crossed the sea.", "The ship sailed across the ocean."},
+                                  {"The banker approved a loan.", "The lender agreed to provide a loan."},
+                                  {"The mechanic repaired a car.", "The technician fixed the car."}};
+        using Layers = std::vector<Curve>;
+        std::vector<Layers> features;
+        unsigned low = first_candidate(info.n_layer), high = last_candidate(info.n_layer);
+        for (auto &pair : pairs) {
+            for (auto text : pair) {
+                sweep.sums.assign(high + 1, Curve(info.n_embd));
+                sweep.counts.assign(high + 1, 0);
+                fovea_kv_page_meta_t meta{};
+                check(fovea_kv_pool_encode_page(h, "pair", text, &meta));
+                for (unsigned i = low; i <= high; ++i)
+                    require(meta.n_tokens && sweep.counts[i] == meta.n_tokens, "incomplete signature");
+                for (auto &row : sweep.sums)
+                    for (auto &v : row)
+                        v /= meta.n_tokens;
+                features.emplace_back(std::move(sweep.sums));
+                sweep.sums.clear();
+            }
+        }
+        auto *margins = json_array();
+        set(report, "per_layer_wsig_margin", margins);
+        double best = -3;
+        unsigned layer = low;
+        for (unsigned i = 0; i < info.n_layer; ++i) {
+            if (i < low || i > high) {
+                append(margins, json_null());
+                continue;
+            }
+            Curve center(info.n_embd);
+            for (auto &f : features)
+                for (size_t k = 0; k < center.size(); ++k)
+                    center[k] += f[i][k] / features.size();
+            for (auto &f : features)
+                for (size_t k = 0; k < center.size(); ++k)
+                    f[i][k] -= center[k];
+            Curve variance(info.n_embd);
+            for (auto &f : features)
+                for (size_t k = 0; k < center.size(); ++k)
+                    variance[k] += f[i][k] * f[i][k];
+            for (auto &f : features)
+                for (size_t k = 0; k < center.size(); ++k)
+                    f[i][k] /= std::sqrt(variance[k] + 1e-12);
+            double margin = 0;
+            for (size_t a = 0; a < features.size(); ++a) {
+                margin += cosine(features[a][i], features[a ^ 1][i]);
+                for (size_t b = 0; b < features.size(); ++b)
+                    if (a / 2 != b / 2)
+                        margin -= cosine(features[a][i], features[b][i]) / (features.size() - 2);
+            }
+            margin /= features.size();
+            append(margins, json_real(margin));
+            if (margin > best) {
+                best = margin;
+                layer = i;
+            }
+        }
+        require(best > 0, "no positive semantic margin");
+        set(report, "peak_wsig_layer", json_integer(layer));
+        reset();
+    }
+
+    void bokeh() {
+        auto *rows = json_array();
+        set(report, "bokeh_sweep", rows);
+        const char *bg = "The code for box A is blue.\n";
+        const char *fg = "The code for box B is red.\n";
+        const char *prompt = "The code for box B is";
+        size_t length = tokens(bg).size() + tokens(fg).size() + tokens(prompt).size();
+        // Score the continuation in context. Standalone tokenization may add a
+        // word boundary or a leading space absent from the full sentence.
+        auto prefix = tokens(prompt);
+        auto full = tokens("The code for box B is red");
+        require(full.size() > prefix.size() && std::equal(prefix.begin(), prefix.end(), full.begin()),
+                "unstable recall token boundary");
+        int target = full[prefix.size()];
+        set(report, "bokeh_tokens", json_integer(length));
+        double baseline = 0;
+        for (int d : shifts) {
+            if (length + d + 4 >= size_t(context) || d > base)
+                continue;
+            if (!d) {
+                mount("background", bg);
+                mount("foreground", fg);
+            } else {
+                check(fovea_kv_stream_reset(h));
+                mount("background", nullptr, d);
+            }
+            probe(prompt, 2);
+            const auto &mass = sweep.gaze[peak].page_raw;
+            double contrast = std::log((mass[1] + 1e-9) / (mass[0] + 1e-9));
+            auto scores = logits();
+            double top = *std::max_element(scores.begin(), scores.end()), total = 0;
+            for (double v : scores)
+                total += std::exp(v - top);
+            double recall = std::exp(scores.at(target) - top) / total;
+            if (!d)
+                baseline = recall;
+            bool safe = recall > 0 && recall >= baseline * min_retention;
+
+            append(rows, json_pack("{s:i,s:f,s:f,s:f,s:f,s:b}", "delta", d, "foreground", mass[1],
+                                   "background", mass[0], "log_contrast", contrast, "recall_probability",
+                                   recall, "safe", int(safe)));
+        }
+        require(baseline > 0, "no usable recall baseline");
+        set(report, "recommended_bokeh_delta", json_integer(select_shift(rows, context, base, length)));
+        reset();
+    }
+
+    void primacy() {
+        for (auto id : {"a", "b", "c"})
+            mount(id, "A plain sheet of paper.\n");
+        Curve bias(3);
+        for (auto [key, prompt] : {std::pair{"question_mass", "What is listed?"},
+                                   std::pair{"instruction_mass", "List the items.\nAnswer:"}}) {
+            probe(prompt, 3);
+            const auto &mass = sweep.gaze[peak].page_raw;
+            double total = std::accumulate(mass.begin(), mass.end(), 0.0);
+            require(total > 0, "no neutral attention");
+            for (size_t i = 0; i < bias.size(); ++i)
+                bias[i] += mass[i] / (2 * total);
+            curve(report, key, mass);
+        }
+        curve(report, "slot_primacy_bias", bias);
+    }
+
+  public:
+    Probes(fovea_kv_t *handle, LayerSweep &layers, json_t *obj) : sweep(layers), h(handle), report(obj) {}
+    void run(int threads) {
+        check(fovea_kv_model_info(h, &info));
+        require(info.open_nvidia_fds == 0, "CPU isolation failed");
+        std::string digest;
+        model = attach_sweep(h, sweep, digest);
+        set(report, "gguf_sha256", json_string(digest.c_str()));
+        architecture();
+        parity(threads);
+        needle();
+        semantics();
+        bokeh();
+        primacy();
+        check(fovea_kv_model_info(h, &info));
+        require(info.open_nvidia_fds == 0, "CPU isolation failed");
+        set(report, "open_nvidia_fds", json_integer(info.open_nvidia_fds));
+        set(report, "conservation_error", json_real(conservation));
+    }
+};
+} // namespace
+
+fovea_kv_status_t fovea_kv_calibrate(const char *path, int32_t threads, char *out, size_t cap) try {
+    if (!out || !cap)
+        return FOVEA_KV_ERR_INVALID_ARG;
+    *out = 0;
+    Json obj(json_object(), json_decref);
+    set(obj.get(), "schema", json_string(schema));
+    fovea_kv_status_t status = FOVEA_KV_OK;
+    try {
+        require(threads > 0 && threads <= 256, "threads must be in [1,256]");
+        fovea_kv_config_t cfg{};
+        fovea_kv_config_default(&cfg);
+        cfg.model_path = path;
+        cfg.threads = threads;
+        cfg.ngl = 0;
+        cfg.n_ctx = 4096;
+        cfg.band1_max_slots = 4;
+        fovea_kv_t *raw = nullptr;
+        char error[512]{};
+        status = fovea_kv_open(&cfg, &raw, error, sizeof(error));
+        require(status == FOVEA_KV_OK, error);
+        LayerSweep sweep;
+        std::unique_ptr<fovea_kv_t, decltype(&fovea_kv_close)> handle(raw, fovea_kv_close);
+        Probes(raw, sweep, obj.get()).run(threads);
+        set(obj.get(), "compatible", json_true());
+    } catch (const std::runtime_error &e) {
+        set(obj.get(), "compatible", json_false());
+        set(obj.get(), "reason", json_string(e.what()));
+        if (status == FOVEA_KV_OK)
+            status = FOVEA_KV_ERR_INVALID_ARG;
+    }
+    size_t size = json_dumpb(obj.get(), out, cap, JSON_INDENT(2));
+    if (!size || size >= cap) {
+        *out = 0;
+        return FOVEA_KV_ERR_BUFFER_TOO_SMALL;
+    }
+    out[size] = 0;
+    return status;
+} catch (const std::bad_alloc &) {
+    return FOVEA_KV_ERR_OOM;
+} catch (...) {
+    return FOVEA_KV_ERR_INTERNAL;
+}
+
+namespace {
+double number(json_t *value, double low, double high) {
+    double x = json_number_value(value);
+    require(json_is_number(value) && std::isfinite(x) && x >= low && x <= high, "invalid number");
+    return x;
+}
+
+int integer(json_t *obj, const char *key, int low, int high) {
+    auto *v = json_object_get(obj, key);
+    require(json_is_integer(v), "expected integer");
+    return int(number(v, low, high));
+}
+
+std::string_view string_field(json_t *obj, const char *key) {
+    const char *s = json_string_value(json_object_get(obj, key));
+    require(s && *s, "missing string");
+    return s;
+}
+
+int peak_index(json_t *values, int n, bool semantic) {
+    require(json_array_size(values) == size_t(n), "wrong curve length");
+    double best = 0;
+    int peak = -1;
+    for (int i = 0; i < n; ++i) {
+        auto *item = json_array_get(values, i);
+        if (semantic && (i < first_candidate(n) || i > last_candidate(n))) {
+            require(json_is_null(item), "unexpected candidate");
+            continue;
+        }
+        double value = semantic ? number(item, -2, 2) : number(item, 0, 1 + tolerance);
+        if (value > best) {
+            peak = i;
+            best = value;
+        }
+    }
+    return peak;
+}
+
+void validate_slots(json_t *obj) {
+    auto *bias = json_object_get(obj, "slot_primacy_bias");
+    size_t n = json_array_size(bias);
+    require(n >= 2 && n <= 4, "invalid slot count");
+    Curve expected(n);
+    for (auto key : {"question_mass", "instruction_mass"}) {
+        auto *row = json_object_get(obj, key);
+        require(json_array_size(row) == n, "invalid mass count");
+        double sum = 0;
+        for (size_t i = 0; i < n; ++i)
+            sum += number(json_array_get(row, i), 0, 1 + tolerance);
+        require(sum > 0 && sum <= 1 + tolerance, "invalid total mass");
+        for (size_t i = 0; i < n; ++i)
+            expected[i] += json_number_value(json_array_get(row, i)) / (2 * sum);
+    }
+    for (size_t i = 0; i < n; ++i)
+        require(std::abs(expected[i] - number(json_array_get(bias, i), 0, 1)) <= tolerance,
+                "invalid slot weight");
+}
+
+int select_shift(json_t *rows, int context, double base, int tokens) {
+    auto size = json_array_size(rows);
+    size_t expected = std::count_if(std::begin(shifts), std::end(shifts),
+                                    [&](int d) { return d + tokens + 4 < context && d <= base; });
+    require(size && size == expected, "invalid sweep length");
+    int selected = 0;
+    double best = -INFINITY, baseline = 0;
+    for (size_t i = 0; i < size; ++i) {
+        auto *row = json_array_get(rows, i);
+        int delta = integer(row, "delta", 0, FOVEA_KV_MAX_BOKEH_DELTA);
+        require(delta == shifts[i] && delta < context && delta <= base, "invalid shift");
+        double fg = number(json_object_get(row, "foreground"), 0, 1 + tolerance);
+        double bg = number(json_object_get(row, "background"), 0, 1 + tolerance);
+        double score = number(json_object_get(row, "log_contrast"), -21, 21);
+        require(fg + bg <= 1 + tolerance &&
+                    std::abs(score - std::log((fg + 1e-9) / (bg + 1e-9))) <= tolerance,
+                "invalid contrast");
+        double recall = number(json_object_get(row, "recall_probability"), 0, 1);
+        if (!i)
+            baseline = recall;
+        bool safe = recall > 0 && recall >= baseline * min_retention;
+        require(baseline > 0 && json_object_get(row, "safe") == json_boolean(safe), "invalid recall");
+        if (safe && score > best) {
+            selected = delta;
+            best = score;
+        }
+    }
+    return selected;
+}
+} // namespace
+
+fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fovea_kv_config_t *cfg,
+                                        int32_t *delta) try {
+    if (!path || !*path || !cfg || !delta || (strict_hash && (!cfg->model_path || !*cfg->model_path)))
+        return FOVEA_KV_ERR_INVALID_ARG;
+    std::vector<uint8_t> bytes;
+    if (!read_profile_bytes(path, bytes))
+        return FOVEA_KV_ERR_IO;
+    Json profile(json_loadb(reinterpret_cast<const char *>(bytes.data()), bytes.size(),
+                            JSON_REJECT_DUPLICATES, nullptr),
+                 json_decref);
+    auto *obj = profile.get();
+    if (!json_is_object(obj) || !json_is_true(json_object_get(obj, "compatible")) ||
+        string_field(obj, "schema") != schema)
+        return FOVEA_KV_ERR_CORRUPT;
+    auto hash = string_field(obj, "gguf_sha256");
+    constexpr char hex[] = "0123456789abcdef";
+    if (hash.size() != 64 || hash.find_first_not_of(hex) != hash.npos)
+        return FOVEA_KV_ERR_CORRUPT;
+    int n = integer(obj, "n_layer", 2, 4096);
+    int g = integer(obj, "peak_gaze_layer", 0, n - 1);
+    int w = integer(obj, "peak_wsig_layer", 0, n - 1);
+    int d = integer(obj, "recommended_bokeh_delta", 0, FOVEA_KV_MAX_BOKEH_DELTA);
+    string_field(obj, "architecture");
+    string_field(obj, "rope_scaling");
+    integer(obj, "n_embd", 1, INT32_MAX);
+    int heads = integer(obj, "n_head", 1, INT32_MAX);
+    integer(obj, "n_head_kv", 1, heads);
+    int train = integer(obj, "n_ctx_train", 256, INT32_MAX);
+    int ctx = integer(obj, "n_ctx", 256, std::min(train, 4096));
+    double base = number(json_object_get(obj, "rope_freq_base"), 1, 1e38);
+    number(json_object_get(obj, "rope_freq_scale"), 1e-38, 1e38);
+    integer(obj, "open_nvidia_fds", 0, 0);
+    integer(obj, "sliding_window", 0, 0);
+    require(json_is_false(json_object_get(obj, "recurrent")) && json_is_false(json_object_get(obj, "hybrid")),
+            "unsupported architecture");
+    for (auto key : {"sharp_logit_error", "bokeh16_logit_error"})
+        require(number(json_object_get(obj, key), 0, 0.01) < 0.01, "failed parity");
+    number(json_object_get(obj, "conservation_error"), 0, tolerance);
+    double depth = number(json_object_get(obj, "peak_gaze_depth"), 0, 1);
+    if (std::abs(depth - double(g) / n) > tolerance ||
+        peak_index(json_object_get(obj, "per_layer_gaze"), n, false) != g ||
+        peak_index(json_object_get(obj, "per_layer_wsig_margin"), n, true) != w ||
+        select_shift(json_object_get(obj, "bokeh_sweep"), ctx, base, integer(obj, "bokeh_tokens", 3, ctx)) !=
+            d)
+        return FOVEA_KV_ERR_CORRUPT;
+    validate_slots(obj);
+    if (strict_hash) {
+        std::array<uint8_t, 32> digest{};
+        uint64_t size;
+        std::string error;
+        if (!model_digest(cfg->model_path, digest, size, error, false))
+            return FOVEA_KV_ERR_IO;
+        for (size_t i = 0; i < digest.size(); ++i) {
+            if (hash[2 * i] != hex[digest[i] >> 4] || hash[2 * i + 1] != hex[digest[i] & 15])
+                return FOVEA_KV_ERR_CORRUPT;
+        }
+    }
+    cfg->gaze_layer = g;
+    cfg->wsig_layer = w;
+    *delta = d;
+    return FOVEA_KV_OK;
+} catch (const std::runtime_error &) {
+    return FOVEA_KV_ERR_CORRUPT;
+} catch (const std::bad_alloc &) {
+    return FOVEA_KV_ERR_OOM;
+} catch (...) {
+    return FOVEA_KV_ERR_INTERNAL;
+}

@@ -2,7 +2,6 @@
 /* fovea_kv_daemon.cpp — Thin line-delimited JSON-RPC stdio daemon built STRICTLY on fovea_kv.h.
  *
  * - Zero app logic, zero llama.cpp headers, explicit error status codes only.
- * - RLIMIT_CORE=(0, 0) enforced at startup.
  * - Hard 1 MiB JSON frame cap, strict UTF-8 validation, strict JSON parser.
  */
 
@@ -20,7 +19,6 @@
 #include <map>
 #include <sstream>
 #include <string>
-#include <sys/resource.h>
 #include <vector>
 
 namespace {
@@ -425,11 +423,6 @@ static bool parse_i32_strict(const std::string &s, int32_t min_v, int32_t max_v,
 } /* anonymous namespace */
 
 int main(int argc, char **argv) {
-    struct rlimit rl{};
-    rl.rlim_cur = 0;
-    rl.rlim_max = 0;
-    (void)::setrlimit(RLIMIT_CORE, &rl);
-
     fovea_kv_config_t cfg{};
     fovea_kv_config_default(&cfg);
     std::string model_path;

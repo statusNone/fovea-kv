@@ -375,6 +375,35 @@ class HudSpan:
     is_token_span: bool = False
 
 
+@dataclass(frozen=True)
+class Calibration:
+    gaze_layer: int
+    wsig_layer: int
+    bokeh_delta: int
+
+
+def load_profile(
+    path: str | Path, *, model_path: Optional[str | Path] = None,
+    strict_hash: bool = False, lib_path: str | Path = DEFAULT_LIB_PATH,
+) -> Calibration:
+    """Validate a calibration. Strict mode requires the original model path."""
+    lib = _bind_lib(Path(lib_path))
+    lib.fovea_kv_load_profile.argtypes = [
+        ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(_CConfig), ctypes.POINTER(ctypes.c_int32)
+    ]
+    lib.fovea_kv_load_profile.restype = ctypes.c_int
+    cfg = _CConfig()
+    if model_path is not None:
+        cfg.model_path = _cstr_bytes(model_path, "model_path")
+    delta = ctypes.c_int32()
+    status = lib.fovea_kv_load_profile(
+        _cstr_bytes(path, "profile"), strict_hash, ctypes.byref(cfg), ctypes.byref(delta)
+    )
+    if status != FoveaKVStatus.OK:
+        raise FoveaKVError(status, "Cannot load calibration profile")
+    return Calibration(cfg.gaze_layer, cfg.wsig_layer, delta.value)
+
+
 class FoveaKVDirect:
     """In-process ctypes wrapper directly over libfovea_kv.so (zero JSON/IPC overhead)."""
 
@@ -396,6 +425,8 @@ class FoveaKVDirect:
         auto_evict_lru: bool = False,
         enable_taps: bool = True,
         lib_path: str | Path = DEFAULT_LIB_PATH,
+        profile: Optional[str | Path] = None,
+        strict_hash: bool = False,
     ) -> None:
         self._lib = _bind_lib(Path(lib_path))
         self._h = ctypes.c_void_p(0)
@@ -414,6 +445,11 @@ class FoveaKVDirect:
         cfg.n_ubatch = int(n_ubatch)
         cfg.ngl = int(ngl)
         cfg.threads = int(threads)
+        self.bokeh_delta = 0
+        if profile is not None:
+            optics = load_profile(profile, model_path=model_path, strict_hash=strict_hash, lib_path=lib_path)
+            gaze_layer, wsig_layer = optics.gaze_layer, optics.wsig_layer
+            self.bokeh_delta = optics.bokeh_delta
         cfg.gaze_layer = int(gaze_layer)
         cfg.wsig_layer = int(wsig_layer)
         cfg.auto_evict_lru = bool(auto_evict_lru)

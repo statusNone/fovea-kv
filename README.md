@@ -2,7 +2,7 @@
 
 A standalone, model-agnostic **C++20 + pure C11 ABI** 3-band KV-cache feed driver built over `llama.cpp`, with zero-dependency bindings for **C11**, **Rust**, **Python (`ctypes`)**, and a thin line-delimited **JSON-RPC stdio daemon**.
 
-`fovea-kv` contains zero application logic, prompt templates, or DSL assumptions. It exposes a fixed-budget unified KV-cache engine with microsecond hot-page mounting, exact hollow-gap RoPE Bokeh separation, read-only zero-drift attention-gaze and semantic-signature (`W_sig`) taps, portable `CKVP0001` KV page serialization, and an optional swappable LoRA slot bay.
+The runtime accepts arbitrary text and uses no application-specific prompt template. It exposes a fixed-budget unified KV-cache engine with microsecond hot-page mounting, exact hollow-gap RoPE Bokeh separation, read-only zero-drift attention-gaze and semantic-signature (`W_sig`) taps, portable `CKVP0001` KV page serialization, and an optional swappable LoRA slot bay.
 
 ---
 
@@ -40,7 +40,7 @@ A single unified KV context (`n_ctx`) is allocated once at `fovea_kv_open` and p
 - C++20 compiler (`g++` or `clang++`) and C11 compiler
 - CMake `>= 3.20`
 - `llama.cpp` shared libraries and headers (`libllama`, `libggml`, `libggml-base`, `llama.h`, `ggml.h`)
-- OpenSSL `libcrypto`
+- OpenSSL `libcrypto` and Jansson `>= 2.10` (including development headers)
 
 ### Build
 
@@ -58,10 +58,11 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFOVEA_LLAMA_DIR=/path/to/llama.
 cmake --build build -j
 ```
 
-This produces:
+For build-tree binaries, set `export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"`. All targets omit RPATH. The build produces these files.
 
-- `build/libfovea_kv.so` — shared library exporting strictly the 31 C11 ABI v1 symbols
+- `build/libfovea_kv.so` — shared library exporting all 31 original C11 ABI v1 symbols and two calibration functions
 - `build/fovea-kv-daemon` — line-delimited JSON-RPC stdio daemon built solely on `include/fovea_kv.h`
+- `build/fovea-calibrate` — CPU-only five-gate GGUF calibration
 - `build/fovea_kv_selftest` — standalone 12-part self-test binary
 
 ### Install & `pkg-config`
@@ -75,6 +76,7 @@ Installs:
 - `<prefix>/include/fovea_kv.h`
 - `<prefix>/lib/libfovea_kv.so`
 - `<prefix>/bin/fovea-kv-daemon`
+- `<prefix>/bin/fovea-calibrate`
 - `<prefix>/lib/pkgconfig/fovea-kv.pc` (relocatable `${pcfiledir}/../..` prefix)
 
 When linking an external C or Rust binary against a non-system `--prefix` install on Linux, pass `-Wl,-rpath,<prefix>/lib` at link time or set `LD_LIBRARY_PATH=<prefix>/lib` at runtime so the dynamic linker locates `libfovea_kv.so`.
@@ -88,6 +90,52 @@ cmake -S . -B build-fault -DCMAKE_BUILD_TYPE=Release -DFOVEA_KV_BUILD_FAULT_TEST
 cmake --build build-fault --target fovea_kv_rollback_test -j
 ./build-fault/fovea_kv_rollback_test --model /path/to/model.gguf
 ```
+
+---
+
+## Zero-training calibration (v1.1.0)
+
+The calibrator reads one GGUF on CPU and writes a profile in the working directory. It never trains, samples a completion, or changes model weights. Use the same backend and thread count to reproduce a run.
+
+```sh
+export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export CUDA_VISIBLE_DEVICES=""
+profile=$(./build/fovea-calibrate model.gguf --ngl 0 --threads 6)
+./build/fovea-calibrate model.gguf --load "$profile" --strict-hash
+```
+
+The default filename is `<gguf_sha256>.fovea.json` using the full file digest. Use `--out PATH` for an explicit filename and `--json` to print the profile in addition to saving it. Only `--ngl 0` is accepted. A failed gate prints a JSON diagnostic with `compatible: false` and a reason, exits nonzero, and leaves any existing profile untouched.
+
+### Reading the five measurements
+
+1. Architecture checks exclude sliding-window, hybrid, recurrent and non-shiftable models. Two single-token probes compare SHARP and a 16-position BOKEH gap against independent llama.cpp contexts. The reference advances cached position metadata while keeping the key at zero. Maximum absolute logit error must be below 0.01. Across all probes and layers the per-head mass error, mean mass error and padding mass must stay within `1e-6`.
+2. `per_layer_gaze` is attention to a synthetic box code between two neutral pages at the last token of the query. The first maximum gives `peak_gaze_layer`. Divide by `n_layer` for `peak_gaze_depth`.
+3. `per_layer_wsig_margin` contains the mean difference between cosine similarity to a paraphrase and to unrelated pages. The probe uses eight pairs and standardizes each coordinate of the token-mean signatures across the 16 pages. Candidates span 40–80% depth inclusive. Other indices are JSON null. The first positive maximum gives `peak_wsig_layer`.
+4. `bokeh_sweep` records foreground and background mass, log mass ratio, and the probability of the first correct answer token for gaps 0, 256, 512, 1024 and 2048. The probe respects the training context, a 4096-position budget, and a conservative gap ceiling of the RoPE base (default 10000 if unspecified). The recommendation maximizes log contrast while retaining at least 80% of baseline probability. Zero means keep the page SHARP. This short recall check cannot establish long-context quality.
+5. `slot_primacy_bias` averages the normalized shares of three identical neutral slots across question and instruction prompts. Subtract it from **slot-normalized** attention in the same order. The two raw mass arrays are also available.
+
+The peaks are probe-specific. For example, in six-thread CPU runs Qwen3-0.6B Q8_0 (28 layers) selected gaze L13, signature L22 and gap 512. Qwen3-4B-Instruct-2507 Q6_K (36 layers) selected L13, L24 and gap 1024. The smaller model's signature margin peaked at the upper edge of the sweep. The original automatic layer defaults remain available when no profile is loaded.
+
+### Applying a profile
+
+`fovea_kv_calibrate(model_path, threads, report, FOVEA_KV_PROFILE_CAP)` produces the JSON in a caller-owned buffer. The loader validates schema, finite values, layer and context bounds, gate results, curves and chosen maxima before changing either layer. Strict mode rereads the entire GGUF and compares its SHA-256. Without strict mode the caller is responsible for matching the model. The file digest identifies the model and does not authenticate the profile.
+
+ABI v1 stores the gap per page. The loader returns it separately so all existing structures keep their layout. Allow room for the gap in the runtime context.
+
+```c
+fovea_kv_config_t cfg;
+fovea_kv_config_default(&cfg);
+cfg.model_path = "model.gguf";
+int32_t delta = 0;
+if (fovea_kv_load_profile("model.fovea.json", true, &cfg, &delta) != FOVEA_KV_OK)
+    return 1;
+/* Open with cfg. After encoding a background page, use
+   fovea_kv_pool_set_state(h, "bg", delta ? FOVEA_KV_PAGE_BOKEH : FOVEA_KV_PAGE_SHARP, delta). */
+```
+
+Rust's `let delta = cfg.load_profile(path, true)?;` applies both layers before `FoveaKv::open`. Python's `load_profile(path, model_path=model, strict_hash=True)` returns a `Calibration` with all three values. Alternatively, open `FoveaKVDirect(model, profile=path, strict_hash=True)` and use `kv.bokeh_delta`.
+
+Run `ctest --test-dir build --output-on-failure` for native loader tests. Run `FOVEA_KV_TEST_MODEL=/path/to/model.gguf python3 python/test_profile.py` to check the Python binding, repeatability and live profile application.
 
 ---
 
@@ -209,13 +257,14 @@ EOF
 
 ---
 
-## C11 ABI v1 Reference (`31` Exported Symbols)
+## C11 ABI v1 Reference (`33` Exported Symbols)
 
 All exported functions contain C++ exceptions at the ABI boundary and return `fovea_kv_status_t` error codes (never unwinding into C, Rust, or Python callers).
 
 | Category | Exported Symbols |
 | --- | --- |
 | **Lifecycle & Metadata (8)** | `fovea_kv_abi_version`, `fovea_kv_status_str`, `fovea_kv_config_default`, `fovea_kv_gen_cfg_default`, `fovea_kv_open`, `fovea_kv_close`, `fovea_kv_last_error`, `fovea_kv_model_info` |
+| **Calibration (2)** | `fovea_kv_calibrate`, `fovea_kv_load_profile` |
 | **Band 0 & Page 0 HUD (2)** | `fovea_kv_set_sinks_text`, `fovea_kv_set_hud` |
 | **Band 1 Hot Pool & `CKVP0001` (10)** | `fovea_kv_pool_encode_page`, `fovea_kv_pool_get_wsig`, `fovea_kv_pool_get_page_meta`, `fovea_kv_pool_set_state`, `fovea_kv_pool_save_ckvp`, `fovea_kv_pool_load_ckvp`, `fovea_kv_encode_ckvp_isolated`, `fovea_kv_pool_evict`, `fovea_kv_pool_clear`, `fovea_kv_pool_stats` |
 | **Band 2 Live Stream (6)** | `fovea_kv_stream_begin`, `fovea_kv_stream_append`, `fovea_kv_stream_generate`, `fovea_kv_gen_result_free`, `fovea_kv_stream_evict_ring`, `fovea_kv_stream_reset` |
@@ -226,10 +275,10 @@ All exported functions contain C++ exceptions at the ABI boundary and return `fo
 
 ## Verified Invariants
 
-- **Clean Pure-C11 ABI:** `include/fovea_kv.h` compiles cleanly with `cc -std=c11 -pedantic-errors -Wall -Wextra -Werror`; `libfovea_kv.so` exports strictly the `31/31` `fovea_kv_*` symbols with zero leaked C++ symbols, zero build-tree RPATH, and zero process-global `setrlimit` mutations.
-- **Exact Numerical Parity:** `0.000000` max absolute logit drift across all `151,936` logits for read-only taps ON vs OFF, `Δ = 0` hot-pool remounts, `Store-As-Base-KV` encoding under active LoRA, `CKVP0001` save/reload and isolated encoding, and exact `0.000000` gap-17 Hollow-Gap RoPE Bokeh parity against an independent native `rope_freq_scale = 17` reference.
+- **Clean Pure-C11 ABI:** `include/fovea_kv.h` compiles cleanly with `cc -std=c11 -pedantic-errors -Wall -Wextra -Werror`; `libfovea_kv.so` exports 33 `fovea_kv_*` symbols including all 31 original functions with zero leaked C++ symbols, zero build-tree RPATH, and zero process-global `setrlimit` mutations.
+- **Exact Numerical Parity:** `0.000000` max absolute logit drift across all `151,936` logits for read-only taps ON vs OFF, `Δ = 0` hot-pool remounts, `Store-As-Base-KV` encoding under active LoRA, `CKVP0001` save/reload and isolated encoding, and exact `0.000000` gap-17 Hollow-Gap RoPE Bokeh parity on the 28-layer self-test model against an independent native `rope_freq_scale = 17` reference.
 - **Transactional Rollback & Memory Safety:** Verified under injected multi-victim Phase-2 OOM, late `remount_seq0` failure, active-stream replace+victim failure, and mid-construction `gen_result` OOM with `0.000000` pre-vs-post live KV logit drift, `evictions_total == 0`, and zero leaks or UB under AddressSanitizer + LeakSanitizer + UBSan.
-- **Deterministic Reproducible Builds:** `libfovea_kv.so`, `fovea-kv-daemon`, and `fovea_kv_selftest` build byte-identically across independent out-of-tree Release directories.
+- **Deterministic Reproducible Builds:** `libfovea_kv.so`, `fovea-calibrate`, `fovea-kv-daemon`, and `fovea_kv_selftest` build byte-identically across independent out-of-tree Release directories.
 - **Cross-Language Parity:** Identical generation text, gaze telemetry, and KV accounting across `FoveaKVDirect` (`ctypes`), `FoveaKVDaemon` (JSON-RPC), and the safe Rust `fovea-kv` crate, with consistent interior-NUL (`\x00` / `\u0000`) rejection across all bindings.
 
 ---

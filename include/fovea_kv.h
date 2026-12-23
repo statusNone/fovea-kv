@@ -214,6 +214,16 @@ FOVEA_KV_API void              fovea_kv_close(fovea_kv_t *h);
 FOVEA_KV_API const char       *fovea_kv_last_error(fovea_kv_t *h);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_model_info(fovea_kv_t *h, fovea_kv_model_info_t *out);
 
+/* CPU-only calibration. On gate failure, returns an error and a diagnostic JSON
+ * object if space permits. Supply FOVEA_KV_PROFILE_CAP bytes for the report. */
+#define FOVEA_KV_PROFILE_CAP 1048576u
+FOVEA_KV_API fovea_kv_status_t fovea_kv_calibrate(const char *model_path, int32_t threads,
+                                                  char *report, size_t capacity);
+/* Updates only gaze_layer and wsig_layer. Delta is a per-page setting in ABI v1.
+ * strict_hash reads cfg->model_path in full. Outputs are unchanged on failure. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash,
+                                                    fovea_kv_config_t *cfg, int32_t *bokeh_delta);
+
 /* 2. Band 0 (Pinned Sinks) & Page 0 (Generic HUD w/ Labeled Spans) */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
                                                        const char *utf8_text,

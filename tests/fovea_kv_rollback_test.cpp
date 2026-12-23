@@ -30,7 +30,6 @@
 #include <new>
 #include <sstream>
 #include <string>
-#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1395,11 +1394,6 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
 } /* anonymous namespace */
 
 int main(int argc, char **argv) {
-    struct rlimit rl{};
-    rl.rlim_cur = 0;
-    rl.rlim_max = 0;
-    (void)setrlimit(RLIMIT_CORE, &rl);
-
     std::string model_path;
     std::string out_path;
     for (int i = 1; i < argc; ++i) {

@@ -21,5 +21,4 @@ fn main() {
     println!("cargo:rerun-if-changed={}", lib_path.display());
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=fovea_kv");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
 }

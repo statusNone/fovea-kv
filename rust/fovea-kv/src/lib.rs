@@ -151,6 +151,12 @@ pub mod sys {
     extern "C" {
         pub fn fovea_kv_abi_version() -> u32;
         pub fn fovea_kv_status_str(st: c_int) -> *const c_char;
+        pub fn fovea_kv_load_profile(
+            path: *const c_char,
+            strict_hash: bool,
+            cfg: *mut fovea_kv_config_t,
+            bokeh_delta: *mut i32,
+        ) -> c_int;
         pub fn fovea_kv_config_default(out: *mut fovea_kv_config_t);
         pub fn fovea_kv_gen_cfg_default(out: *mut fovea_kv_gen_cfg_t);
         pub fn fovea_kv_open(
@@ -361,6 +367,28 @@ pub struct Config {
 }
 
 impl Config {
+    /// Apply calibrated layers and return the delta for pool_set_state.
+    /// With strict_hash, read and verify the full GGUF before applying either layer.
+    pub fn load_profile(&mut self, path: &str, strict_hash: bool) -> Result<i32, FoveaKvError> {
+        let model = to_cstring(&self.model_path)?;
+        let profile = to_cstring(path)?;
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_config_t>() };
+        raw.model_path = model.as_ptr();
+        let mut delta = 0;
+        let rc = unsafe {
+            sys::fovea_kv_load_profile(profile.as_ptr(), strict_hash, &mut raw, &mut delta)
+        };
+        if rc != 0 {
+            return Err(FoveaKvError {
+                status: Status::from(rc),
+                message: "Cannot load calibration profile".to_owned(),
+            });
+        }
+        self.gaze_layer = raw.gaze_layer;
+        self.wsig_layer = raw.wsig_layer;
+        Ok(delta)
+    }
+
     pub fn new(model_path: impl Into<String>) -> Self {
         Self {
             model_path: model_path.into(),
