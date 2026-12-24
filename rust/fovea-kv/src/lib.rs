@@ -53,6 +53,19 @@ pub mod sys {
     }
 
     #[repr(C)]
+    #[derive(Debug, Clone)]
+    pub struct fovea_kv_arch_info_t {
+        pub arch_kind: c_int,
+        pub n_layer: u32,
+        pub n_global_attn_layers: u32,
+        pub is_hybrid: bool,
+        pub is_nope: bool,
+        pub rope_bokeh_supported: bool,
+        pub kv_bytes_per_token: u64,
+        pub global_attn_mask: [u64; 64],
+    }
+
+    #[repr(C)]
     pub struct fovea_kv_span_t {
         pub label: *const c_char,
         pub start: u32,
@@ -167,6 +180,7 @@ pub mod sys {
         ) -> c_int;
         pub fn fovea_kv_close(h: *mut fovea_kv_handle);
         pub fn fovea_kv_last_error(h: *mut fovea_kv_handle) -> *const c_char;
+        pub fn fovea_kv_arch_info(h: *mut fovea_kv_handle, out: *mut fovea_kv_arch_info_t) -> c_int;
         pub fn fovea_kv_model_info(h: *mut fovea_kv_handle, out: *mut fovea_kv_model_info_t) -> c_int;
         pub fn fovea_kv_set_sinks_text(
             h: *mut fovea_kv_handle,
@@ -484,6 +498,36 @@ pub struct GenResult {
     pub elapsed_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchKind {
+    PureGqa,
+    HybridRecurrentRope,
+    HybridRecurrentNope,
+    UnsupportedSwa,
+    UnsupportedRecurrent,
+    Unknown(i32),
+}
+
+pub type ArchInfo = sys::fovea_kv_arch_info_t;
+
+impl ArchInfo {
+    pub fn kind(&self) -> ArchKind {
+        match self.arch_kind {
+            0 => ArchKind::PureGqa,
+            1 => ArchKind::HybridRecurrentRope,
+            2 => ArchKind::HybridRecurrentNope,
+            3 => ArchKind::UnsupportedSwa,
+            4 => ArchKind::UnsupportedRecurrent,
+            code => ArchKind::Unknown(code),
+        }
+    }
+
+    pub fn global_attn_layers(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.n_layer.min(4096))
+            .filter(|&i| self.global_attn_mask[(i / 64) as usize] & (1 << (i % 64)) != 0)
+    }
+}
+
 pub type ModelInfo = sys::fovea_kv_model_info_t;
 pub type PoolStats = sys::fovea_kv_stats_t;
 
@@ -581,6 +625,13 @@ impl FoveaKv {
             status: Status::from(rc),
             message: msg,
         })
+    }
+
+    pub fn arch_info(&self) -> Result<ArchInfo, FoveaKvError> {
+        let mut info = std::mem::MaybeUninit::uninit();
+        self.check(unsafe { sys::fovea_kv_arch_info(self.handle, info.as_mut_ptr()) })?;
+        // The successful query writes every field.
+        Ok(unsafe { info.assume_init() })
     }
 
     pub fn model_info(&self) -> Result<ModelInfo, FoveaKvError> {

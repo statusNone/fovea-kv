@@ -5,7 +5,7 @@ Provides BOTH:
   - FoveaKVDirect: in-process ctypes wrapper directly over build/libfovea_kv.so
   - FoveaKVDaemon: subprocess line-delimited JSON-RPC client over build/fovea-kv-daemon
 
-Zero external dependencies, zero assert(), zero preexec_fn, no import-time process mutations.
+Zero external dependencies, zero preexec_fn, no import-time process mutations.
 """
 
 from __future__ import annotations
@@ -43,6 +43,14 @@ class FoveaKVStatus(IntEnum):
     ERR_INTERNAL = 11
     ERR_OOM = 12
     ERR_RING_FULL = 13
+
+
+class ArchKind(IntEnum):
+    PURE_GQA = 0
+    HYBRID_RECURRENT_ROPE = 1
+    HYBRID_RECURRENT_NOPE = 2
+    UNSUPPORTED_SWA = 3
+    UNSUPPORTED_RECURRENT = 4
 
 
 class PageMode(IntEnum):
@@ -98,6 +106,19 @@ class _CConfig(ctypes.Structure):
         ("wsig_layer", ctypes.c_int32),
         ("auto_evict_lru", ctypes.c_bool),
         ("enable_taps", ctypes.c_bool),
+    ]
+
+
+class _CArchInfo(ctypes.Structure):
+    _fields_ = [
+        ("arch_kind", ctypes.c_int),
+        ("n_layer", ctypes.c_uint32),
+        ("n_global_attn_layers", ctypes.c_uint32),
+        ("is_hybrid", ctypes.c_bool),
+        ("is_nope", ctypes.c_bool),
+        ("rope_bokeh_supported", ctypes.c_bool),
+        ("kv_bytes_per_token", ctypes.c_uint64),
+        ("global_attn_mask", ctypes.c_uint64 * 64),
     ]
 
 
@@ -238,6 +259,8 @@ def _bind_lib(lib_path: Path) -> ctypes.CDLL:
     lib.fovea_kv_close.restype = None
     lib.fovea_kv_last_error.argtypes = [ctypes.c_void_p]
     lib.fovea_kv_last_error.restype = ctypes.c_char_p
+    lib.fovea_kv_arch_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CArchInfo)]
+    lib.fovea_kv_arch_info.restype = ctypes.c_int
     lib.fovea_kv_model_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CModelInfo)]
     lib.fovea_kv_model_info.restype = ctypes.c_int
     lib.fovea_kv_set_sinks_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32)]
@@ -485,6 +508,21 @@ class FoveaKVDirect:
 
     def abi_version(self) -> int:
         return int(self._lib.fovea_kv_abi_version())
+
+    def arch_info(self) -> Dict[str, Any]:
+        a = _CArchInfo()
+        self._check(self._lib.fovea_kv_arch_info(self._h, ctypes.byref(a)))
+        return {
+            "arch_kind": ArchKind(a.arch_kind),
+            "n_layer": a.n_layer,
+            "n_global_attn_layers": a.n_global_attn_layers,
+            "is_hybrid": a.is_hybrid,
+            "is_nope": a.is_nope,
+            "rope_bokeh_supported": a.rope_bokeh_supported,
+            "kv_bytes_per_token": a.kv_bytes_per_token,
+            "global_attn_layers": [i for i in range(a.n_layer)
+                                   if a.global_attn_mask[i // 64] & (1 << (i % 64))],
+        }
 
     def model_info(self) -> Dict[str, Any]:
         mi = _CModelInfo()

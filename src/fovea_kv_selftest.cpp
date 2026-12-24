@@ -12,7 +12,7 @@
  */
 
 #include "fovea_kv.h"
-#include <llama.h>
+#include "llama.h"
 
 #include <algorithm>
 #include <chrono>

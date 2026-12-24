@@ -2,7 +2,7 @@
 #include "calibration_internal.h"
 
 #include <jansson.h>
-#include <llama.h>
+#include "llama.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -16,7 +16,7 @@
 namespace {
 using Json = std::unique_ptr<json_t, decltype(&json_decref)>;
 using Curve = std::vector<double>;
-constexpr char schema[] = "fovea_calibration_v1";
+constexpr char schema[] = "fovea_calibration_v2";
 constexpr int shifts[] = {0, 256, 512, 1024, 2048};
 constexpr double tolerance = 1e-6;
 constexpr double min_retention = 0.8;
@@ -87,11 +87,16 @@ static bool hold_key(ggml_tensor *t, bool ask, void *data) noexcept {
 }
 
 double reference_error(llama_model *model, int threads, llama_token page, llama_token query, int delta,
-                       const std::vector<float> &actual) {
+                       const std::vector<float> &actual, llama_token sink) {
     bool held = false;
     auto cp = llama_context_default_params();
     cp.cb_eval = hold_key;
     cp.cb_eval_user_data = &held;
+    const bool hybrid = llama_model_is_hybrid(model);
+    if (hybrid) {
+        cp.n_seq_max = 2;
+        cp.kv_unified = true;
+    }
     cp.n_ctx = 256;
     cp.n_batch = cp.n_ubatch = 128;
     cp.n_threads = cp.n_threads_batch = threads;
@@ -100,19 +105,50 @@ double reference_error(llama_model *model, int threads, llama_token page, llama_
 
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model, cp), llama_free);
     require(bool(ctx), "cannot initialize parity reference");
-    for (llama_pos pos : {0, delta + 1}) {
-        if (pos && delta)
-            llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, 1, delta);
+    auto decode = [&](llama_pos pos, llama_token token, bool output) {
         std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
             llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
         require(bool(batch), "cannot allocate reference batch");
-        int i = llama_batch_ext_add_token(batch.get(), 0, pos ? query : page);
+        int i = llama_batch_ext_add_token(batch.get(), 0, token);
         require(i >= 0 && llama_batch_ext_set_pos(batch.get(), i, &pos) &&
-                    llama_batch_ext_set_output_logits(batch.get(), i, pos > 0) &&
+                    llama_batch_ext_set_output_logits(batch.get(), i, output) &&
                     llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
                 "reference decode failed");
+    };
+    auto mem = llama_get_memory(ctx.get());
+    if (hybrid) {
+        // Independent reference encodes directly on one sequence, with no
+        // page copy or mount. Discard only the page's recurrent contribution.
+        constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        auto save = [&](int seq) {
+            std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx.get(), seq, flags));
+            require(data.size() && llama_state_seq_get_data_ext(ctx.get(), data.data(), data.size(),
+                                                               seq, flags) == data.size(), "reference save");
+            return data;
+        };
+        auto load = [&](int seq, const std::vector<uint8_t> &data) {
+            require(llama_state_seq_set_data_ext(ctx.get(), data.data(), data.size(), seq, flags) ==
+                    data.size(), "reference restore");
+        };
+        decode(0, sink, false);
+        auto state = save(0);
+        decode(1, page, false);
+        if (llama_memory_can_shift(mem)) {
+            load(1, state);
+            llama_memory_seq_add(mem, 1, 0, -1, 1 + delta);
+            state = save(1);
+            if (delta) llama_memory_seq_add(mem, 0, 1, 2, delta);
+        }
+        load(0, state);
+        decode(2 + delta, query, true);
+        require(!delta || !llama_memory_can_shift(mem) || held ||
+                llama_model_rope_type(model) == LLAMA_ROPE_TYPE_NONE, "missing reference key shift");
+    } else {
+        decode(0, page, false);
+        if (delta) llama_memory_seq_add(mem, 0, 0, 1, delta);
+        decode(1 + delta, query, true);
+        require(!delta || held, "missing reference key shift");
     }
-    require(!delta || held, "missing reference key shift");
     const float *ref = llama_get_logits_ith(ctx.get(), -1);
     require(ref, "missing reference logits");
     double error = 0;
@@ -127,6 +163,10 @@ class Probes {
     LayerSweep &sweep;
     fovea_kv_t *h;
     fovea_kv_model_info_t info{};
+    fovea_kv_arch_info_t layout{};
+    bool global(size_t i) const {
+        return layout.global_attn_mask[i / 64] & (uint64_t{1} << (i % 64));
+    }
     llama_model *model;
     json_t *report;
     double conservation = 0;
@@ -162,7 +202,9 @@ class Probes {
     void probe(const char *prompt, size_t slots) {
         sweep.gaze.assign(info.n_layer, {});
         check(fovea_kv_stream_begin(h, prompt, nullptr));
-        for (const auto &g : sweep.gaze) {
+        for (size_t i = 0; i < sweep.gaze.size(); ++i) {
+            if (!global(i)) continue;
+            const auto &g = sweep.gaze[i];
             require(g.valid && g.page_raw.size() == slots, "missing layer attention");
             conservation =
                 std::max({conservation, g.max_head_err, std::abs(g.mass_sum - 1), std::abs(g.pad_mass)});
@@ -181,12 +223,21 @@ class Probes {
     }
 
     void architecture() {
-        require(!llama_model_is_recurrent(model) && !llama_model_is_hybrid(model),
-                "recurrent or hybrid layers unsupported");
-        require(!llama_model_n_swa(model), "sliding-window attention unsupported");
+        check(fovea_kv_arch_info(h, &layout));
         auto rope = llama_model_rope_type(model);
-        require(info.memory_can_shift && (rope == LLAMA_ROPE_TYPE_NORM || rope == LLAMA_ROPE_TYPE_NEOX),
-                "requires shiftable one-dimensional RoPE");
+        require(layout.is_hybrid || (info.memory_can_shift &&
+                (rope == LLAMA_ROPE_TYPE_NORM || rope == LLAMA_ROPE_TYPE_NEOX)),
+                "unsupported position encoding");
+        set(report, "arch_kind", json_string(!layout.is_hybrid ? "PURE_GQA" :
+            layout.is_nope ? "HYBRID_RECURRENT_NOPE" : "HYBRID_RECURRENT_ROPE"));
+        set(report, "kv_bytes_per_token", json_integer(layout.kv_bytes_per_token));
+        set(report, "n_global_attn_layers", json_integer(layout.n_global_attn_layers));
+        auto *ids = json_array();
+        set(report, "global_attn_layers", ids);
+        for (unsigned i = 0; i < layout.n_layer; ++i)
+            if (global(i)) append(ids, json_integer(i));
+        set(report, "bokeh_mode", json_string(layout.is_nope ? "nope_paginate" : "rope"));
+        set(report, "bokeh_supported", json_boolean(layout.rope_bokeh_supported));
         int train = llama_model_n_ctx_train(model);
         context = std::min(train, 4096);
         auto arch = metadata(model, "general.architecture");
@@ -209,12 +260,16 @@ class Probes {
         set(report, "n_embd", json_integer(info.n_embd));
         set(report, "n_ctx_train", json_integer(train));
         set(report, "n_ctx", json_integer(context));
-        set(report, "rope_freq_base", json_real(base));
-        set(report, "rope_freq_scale", json_real(scale));
+        set(report, "rope_freq_base", layout.is_nope ? json_null() : json_real(base));
+        set(report, "rope_freq_scale", layout.is_nope ? json_null() : json_real(scale));
         set(report, "rope_scaling", json_string(scaling.empty() ? "none" : scaling.c_str()));
         set(report, "sliding_window", json_integer(0));
         set(report, "recurrent", json_false());
-        set(report, "hybrid", json_false());
+        set(report, "hybrid", json_boolean(layout.is_hybrid));
+        if (arch == "dory2") {
+            set(report, "kv_cache_mode", json_string("last_loop"));
+            set(report, "num_loops", json_integer(std::stoi(metadata(model, "dory2.num_loops"))));
+        }
     }
 
     void parity(int threads) {
@@ -227,23 +282,37 @@ class Probes {
         }
         require(words.size() == 2, "cannot form single-token parity probe");
         std::vector<float> sharp;
+        if (layout.is_hybrid) {
+            check(fovea_kv_set_sinks_text(h, words[1], nullptr));
+            sweep.check_state = true;
+        }
         for (int delta : {0, 16}) {
-            mount("page", words[0], delta);
+            const int gap = layout.is_nope ? 0 : delta;
+            sweep.state_verified = false;
+            mount("page", words[0], gap);
             probe(words[1], 1);
             fovea_kv_stats_t stats{};
             check(fovea_kv_pool_stats(h, &stats));
-            require(stats.logical_pos == unsigned(2 + delta) && stats.kv_active == 2,
+            require(stats.logical_pos == unsigned(2 + layout.is_hybrid + gap) && stats.kv_active == unsigned(2 + layout.is_hybrid),
                     "incorrect hollow-gap positions");
             auto actual = logits();
             if (!delta)
                 sharp = actual;
+            else if (layout.is_nope)
+                require(actual == sharp, "unstable NoPE logits");
             else
                 require(actual != sharp, "hollow gap had no effect on logits");
             double err =
-                reference_error(model, threads, tokens(words[0])[0], tokens(words[1])[0], delta, actual);
-            set(report, delta ? "bokeh16_logit_error" : "sharp_logit_error", json_real(err));
-            require(err < 0.01, "RoPE parity failed");
+                reference_error(model, threads, tokens(words[0])[0], tokens(words[1])[0], delta, actual, tokens(words[1])[0]);
+            set(report, delta ? (layout.is_nope ? "gap16_logit_error" : "bokeh16_logit_error") : "sharp_logit_error", json_real(err));
+            require(err == 0, "logit parity failed");
+            require(!layout.is_hybrid || sweep.state_verified, "missing recurrent verification");
             reset();
+        }
+        if (layout.is_hybrid) {
+            sweep.check_state = false;
+            set(report, "recurrent_state_bleed", json_real(0));
+            check(fovea_kv_set_sinks_text(h, "Reference entries:\n", nullptr));
         }
     }
 
@@ -268,6 +337,7 @@ class Probes {
                 check(fovea_kv_stream_reset(h));
                 probe(query, slots);
                 for (size_t layer = 0; layer < info.n_layer; ++layer) {
+                    if (!global(layer)) continue;
                     const auto &mass = sweep.gaze[layer].page_raw;
                     double total = std::accumulate(mass.begin(), mass.end(), 0.0);
                     minimum[layer] = std::min(minimum[layer], total);
@@ -436,7 +506,11 @@ class Probes {
         parity(threads);
         needle();
         semantics();
-        bokeh();
+        if (layout.is_nope) {
+            set(report, "recommended_bokeh_delta", json_integer(0));
+            set(report, "bokeh_sweep", json_array());
+        } else bokeh();
+        set(report, "bokeh_delta", json_incref(json_object_get(report, "recommended_bokeh_delta")));
         primacy();
         check(fovea_kv_model_info(h, &info));
         require(info.open_nvidia_fds == 0, "CPU isolation failed");
@@ -593,7 +667,10 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
                  json_decref);
     auto *obj = profile.get();
     if (!json_is_object(obj) || !json_is_true(json_object_get(obj, "compatible")) ||
-        string_field(obj, "schema") != schema || string_field(obj, "gaze_metric") != gaze_metric)
+        string_field(obj, "gaze_metric") != gaze_metric)
+        return FOVEA_KV_ERR_CORRUPT;
+    const bool legacy = string_field(obj, "schema") == "fovea_calibration_v1";
+    if (!legacy && string_field(obj, "schema") != schema)
         return FOVEA_KV_ERR_CORRUPT;
     auto hash = string_field(obj, "gguf_sha256");
     constexpr char hex[] = "0123456789abcdef";
@@ -610,21 +687,57 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
     integer(obj, "n_head_kv", 1, heads);
     int train = integer(obj, "n_ctx_train", 256, INT32_MAX);
     int ctx = integer(obj, "n_ctx", 256, std::min(train, 4096));
-    double base = number(json_object_get(obj, "rope_freq_base"), 1, 1e38);
-    number(json_object_get(obj, "rope_freq_scale"), 1e-38, 1e38);
+    const bool no_freq = !legacy && string_field(obj, "arch_kind") == "HYBRID_RECURRENT_NOPE";
+    double base = 0;
+    if (no_freq) {
+        require(json_is_null(json_object_get(obj, "rope_freq_base")) &&
+                json_is_null(json_object_get(obj, "rope_freq_scale")), "unexpected NoPE frequency");
+    } else {
+        base = number(json_object_get(obj, "rope_freq_base"), 1, 1e38);
+        number(json_object_get(obj, "rope_freq_scale"), 1e-38, 1e38);
+    }
     integer(obj, "open_nvidia_fds", 0, 0);
     integer(obj, "sliding_window", 0, 0);
-    require(json_is_false(json_object_get(obj, "recurrent")) && json_is_false(json_object_get(obj, "hybrid")),
-            "unsupported architecture");
-    for (auto key : {"sharp_logit_error", "bokeh16_logit_error"})
-        require(number(json_object_get(obj, key), 0, 0.01) < 0.01, "failed parity");
+    auto *hybrid = json_object_get(obj, "hybrid");
+    require(json_is_false(json_object_get(obj, "recurrent")) && json_is_boolean(hybrid) &&
+            (!legacy || json_is_false(hybrid)), "unsupported architecture");
+    bool nope = false;
+    if (!legacy) {
+        auto kind = string_field(obj, "arch_kind");
+        nope = kind == "HYBRID_RECURRENT_NOPE";
+        require(kind == "PURE_GQA" || kind == "HYBRID_RECURRENT_ROPE" || nope, "unknown architecture");
+        require(json_is_true(hybrid) == (kind != "PURE_GQA") &&
+                string_field(obj, "bokeh_mode") == (nope ? "nope_paginate" : "rope") &&
+                json_object_get(obj, "bokeh_supported") == json_boolean(!nope) &&
+                integer(obj, "bokeh_delta", 0, FOVEA_KV_MAX_BOKEH_DELTA) == d, "inconsistent architecture");
+        int count = integer(obj, "n_global_attn_layers", 1, n);
+        auto *ids = json_object_get(obj, "global_attn_layers");
+        require(json_array_size(ids) == size_t(count) && (json_is_true(hybrid) || count == n),
+                "wrong global count");
+        integer(obj, "kv_bytes_per_token", 1, INT32_MAX);
+        int prev = -1;
+        auto *gaze = json_object_get(obj, "per_layer_gaze");
+        for (int i = 0; i <= count; ++i) {
+            auto *id = json_array_get(ids, i);
+            require(i == count || json_is_integer(id), "invalid layer index");
+            int layer = i == count ? n : int(number(id, prev + 1, n - 1));
+            for (int j = prev + 1; j < layer; ++j)
+                number(json_array_get(gaze, j), 0, 0);
+            prev = layer;
+        }
+        if (json_is_true(hybrid)) number(json_object_get(obj, "recurrent_state_bleed"), 0, 0);
+        if (nope) require(!d && json_is_array(json_object_get(obj, "bokeh_sweep")) &&
+                          !json_array_size(json_object_get(obj, "bokeh_sweep")), "invalid NoPE sweep");
+    }
+    for (auto key : {"sharp_logit_error", nope ? "gap16_logit_error" : "bokeh16_logit_error"})
+        require(number(json_object_get(obj, key), 0, legacy ? 0.01 : 0) < 0.01, "failed parity");
     number(json_object_get(obj, "conservation_error"), 0, tolerance);
     double depth = number(json_object_get(obj, "peak_gaze_depth"), 0, 1);
     if (std::abs(depth - double(g) / n) > tolerance ||
         peak_index(json_object_get(obj, "per_layer_gaze"), n, false) != g ||
         peak_index(json_object_get(obj, "per_layer_wsig_margin"), n, true) != w ||
-        select_shift(json_object_get(obj, "bokeh_sweep"), ctx, base, integer(obj, "bokeh_tokens", 3, ctx)) !=
-            d)
+        (!nope && select_shift(json_object_get(obj, "bokeh_sweep"), ctx, base,
+                               integer(obj, "bokeh_tokens", 3, ctx)) != d))
         return FOVEA_KV_ERR_CORRUPT;
     validate_slots(obj);
     if (strict_hash) {

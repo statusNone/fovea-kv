@@ -79,6 +79,32 @@ class ProfileTests(unittest.TestCase):
         self.assertGreater(sum(margins), 0)
         self.assertAlmostEqual(obj["per_layer_gaze"][peak], sum(margins) / len(margins), delta=1e-6)
 
+    def test_nope_profile(self):
+        data = json.loads(PROFILE.read_text())
+        data.update(schema="fovea_calibration_v2", arch_kind="HYBRID_RECURRENT_NOPE",
+                    hybrid=True, bokeh_mode="nope_paginate", bokeh_supported=False,
+                    bokeh_delta=0, recommended_bokeh_delta=0, bokeh_sweep=[],
+                    n_global_attn_layers=2, global_attn_layers=[1, 2], kv_bytes_per_token=256,
+                    per_layer_gaze=[0, 0.6, 0.4, 0], gap16_logit_error=0,
+                    recurrent_state_bleed=0, rope_freq_base=None, rope_freq_scale=None)
+        del data["bokeh16_logit_error"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile"
+            path.write_text(json.dumps(data))
+            self.assertEqual(load_profile(path), Calibration(1, 2, 0))
+            for key, value in [
+                ("bokeh_delta", 16), ("bokeh_supported", True), ("bokeh_mode", "rope"),
+                ("gap16_logit_error", 1e-7), ("recurrent_state_bleed", 1e-7),
+                ("global_attn_layers", [2, 3]), ("global_attn_layers", [1, 1]),
+                ("global_attn_layers", [1, 4]), ("n_global_attn_layers", 1),
+                ("kv_bytes_per_token", 0), ("hybrid", False), ("sliding_window", 128),
+                ("arch_kind", "UNSUPPORTED_RECURRENT"),
+            ]:
+                with self.subTest(key=key, value=value):
+                    path.write_text(json.dumps({**data, key: value}))
+                    with self.assertRaises(FoveaKVError):
+                        load_profile(path)
+
     def test_strict_hash(self):
         with tempfile.TemporaryDirectory() as root:
             model = Path(root) / "model"

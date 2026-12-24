@@ -1,0 +1,4 @@
+{
+    global: fovea_kv_*;
+    local: *;
+};

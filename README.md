@@ -1,8 +1,8 @@
-# fovea-kv
+# fovea-kv v2.0.0
 
-A zero-training KV-cache optics driver for `llama.cpp`. Encode a passage once, mount it in an isolated Band-1 slot and change its apparent distance from the prompt without rewriting the prompt or inserting filler tokens.
+Mount text pages in a running `llama.cpp` context without putting page text in the query. The C++20 driver exposes a C11 ABI with Rust and Python bindings. Version 2 adds global attention on recurrent hybrids while retaining all 33 ABI v1 functions and all existing struct layouts.
 
-The C++20 engine exposes a C11 ABI with Rust and Python bindings. **SHARP** keeps a page in focus (Δ = 0). **BOKEH** adds a RoPE position gap (+Δ*) chosen by a Weber–Fechner log-contrast sweep. Read-only taps report where attention goes (gaze) and what each page represents (its semantic signature, `W_sig`). The built-in `fovea-calibrate` runs five gates on CPU. Both RoPE parity probes measured **0.000000** maximum logit error on eight tested models.
+**SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
 ## One context, three bands
 
@@ -20,9 +20,33 @@ The C++20 engine exposes a C11 ABI with Rust and Python bindings. **SHARP** keep
 - **Band 1** encodes pages on separate sequences. A mount shares their KV cells with the live sequence. A gap consumes position range but adds no KV cells. Slot and token budgets bound the pool.
 - **Band 2** holds the live stream. Evicting old tokens leaves both the prefix and mounted pages intact.
 
-The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool also supports optional LRU eviction and `CKVP0001` page snapshots bound to the model identity.
+The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA supports model-bound `CKVP0001` snapshots. Hybrid save, load and isolated encode return `FOVEA_KV_ERR_INVALID_ARG` because this format lacks the tokens needed to relocate a page.
 
-## Verified cross-architecture optics
+## Global-only VIP lane for recurrent hybrids
+
+The driver uses stock public `llama.h` and requires no fork or patches. Each hybrid page is encoded with the pinned sinks on a separate sequence. The pool keeps its global K/V cells and token IDs. A mount restores the post-sink recurrent state with a reusable host `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` snapshot. The live query can attend to the pages without inheriting their DeltaNet, GDP or Mamba state.
+
+- **Qwen3.5** uses multi-position RoPE. Stock memory cannot shift these cells. Forward batch positions provide the gap directly. The driver reuses KV at unchanged positions and re-encodes moved pages on scratch space. Changing sinks also invalidates cached prefixes.
+- **Dory 2.0** requires a stock build that recognizes `dory2`. The public KV override selects `last_loop` while preserving the GGUF loop count. The final loop supplies the repeated layers' gaze and signature measurements. A scratch sequence advances the recurrent timestamp without shifting sink keys.
+- **Capacity** must cover the pinned pages and live stream, plus scratch cells for relocated pages and a shadow stream during remount. Recurrent storage scales with the configured sequence count. Set `band1_max_slots` to the number of pages needed. Hybrid ring eviction replays retained tokens.
+- **Inspection** uses `fovea_kv_arch_info` in C, `arch_info()` in Rust and Python, and `global_attn_layers()` on the Rust result. Automatic gaze chooses a nearby global layer. An explicit inactive gaze layer is rejected. The ABI version remains 1.
+
+### Local v2 measurements
+
+CPU calibration on Q6_K hybrids used separate reference contexts. Both had zero maximum logit error for SHARP and the +16 test, and byte-identical recurrent snapshots after normalizing sequence identity and timestamp. The +16 test measures gap invariance for NoPE. The causal probes used greedy decoding with the strict-hash profile on a laptop RTX 4050.
+
+| Model | Global layers | F16 bytes/token | Gaze | `W_sig` | Calibration | Conservation | Closed → SHARP |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Qwen3.5-4B | 3, 7, 11, 15, 19, 23, 27, 31 | 32,768 | L19 | L26 | +2048 | 1.66e-7 | 1/24 → 24/24 |
+| Dory 2.0 4B, four loops | 5, 12, 19, 26, 33, 42 | 24,576 | L26 | L43 | `nope_paginate` | 1.49e-7 | 1/24 → 24/24 |
+
+The Qwen3.5 payload is 4× smaller than a 32-layer dense equivalent (131,072 bytes/token). Dory is 6× smaller than Qwen3-4B (147,456 bytes/token), or 2.5× smaller than Dory's default four-loop `per_loop` cache (61,440 bytes/token). These ratios count logical attention payload only. They exclude model weights, recurrent state and temporary allocations.
+
+In 16 counterbalanced Qwen3.5 conflict pairs the nearer answer won 15/32 with both pages SHARP, 28/32 at a fixed +1024 gap and 29/32 at the calibrated +2048 gap. The +2048 test used a 4096-position context to leave room for the pages and query. These are short retrieval probes. Other hybrid GGUF variants, including Granite and Qwen4, need their own calibration.
+
+### Pure GQA reference results
+
+The local v2 CPU reruns of Qwen3-0.6B and Qwen3-4B Instruct 2507 matched every common v1.1.0 calibration field except the schema identifier. Each improved from 0/4 to 4/4 mounted codes. Recency results matched the first two rows below.
 
 Eight pure grouped-query attention (GQA) models from Alibaba, Meta and Mistral AI span 28–64 layers and RoPE bases from 500K to 100M. The CPU runs used `fovea-kv` v1.1.0 and `llama.cpp` revision `1579b0254527`. A second run of the same 0.6B GGUF on another CPU is excluded from the counts.
 
@@ -61,14 +85,9 @@ These are trial-level comparisons paired by model, memory pair and orientation. 
 - On Qwen3-32B the order reverses relative to the 36-layer models. `W_sig` peaks early at L26 (40.6% of 64 layers) and gaze peaks deep at L52 (81.2%).
 - Δ* varies non-monotonically with RoPE base. Mistral-Small-24B at 100M peaked at +256, the same gap as Llama-3.1-8B at 500K.
 
-### Gate 1 architectural controls
+### Unsupported layouts
 
-Both controls failed closed with `rc=1` and `compatible: false`. No later gates ran and no partial profile was published.
-
-| Model | Diagnostic |
-| --- | --- |
-| Gemma-2-2B-it | `sliding-window attention unsupported` |
-| Granite-4.0-H-Micro | `recurrent or hybrid layers unsupported` |
+Sliding-window attention, including mixed SWA/global models, and purely recurrent models fail at open. The calibration CLI returns status 1 with `compatible=false` and publishes no profile. The architecture tests use tiny Gemma-2 and Mamba fixtures to exercise both paths.
 
 ## Build and calibrate
 
@@ -91,13 +110,15 @@ Run `fovea-calibrate <model.gguf>` to write `<gguf_sha256>.fovea.json` in the wo
 ./build/fovea-calibrate model.gguf --load model.fovea.json --strict-hash
 ```
 
-1. **Compatibility** checks the architecture, SHARP and BOKEH parity and attention conservation.
-2. **Gaze** rotates the target through three slots over six trials and selects the strongest positive mean margin over the best distractor.
+1. **Compatibility** checks SHARP, +16 RoPE parity or NoPE gap invariance, attention conservation and recurrent isolation where applicable.
+2. **Gaze** evaluates only global attention layers. It rotates the target through three slots over six trials and selects the strongest positive mean margin over the best distractor.
 3. **Signature** searches 40–85% of model depth for the largest cosine margin between paraphrases and unrelated pages.
-4. **Bokeh** maximizes log attention contrast over eligible gaps of 0, 256, 512, 1024 and 2048 while retaining at least 80% of the baseline first-answer-token probability.
+4. **Bokeh** skips the sweep for NoPE and returns a zero delta. On rotary models it maximizes log attention contrast over eligible gaps of 0, 256, 512, 1024 and 2048 while retaining at least 80% of the baseline first-answer-token probability.
 5. **Primacy** measures how three identical pages divide attention by slot.
 
-Load the profile before opening the engine. Strict mode checks the GGUF digest. The loader sets both tap layers and returns Δ* separately for per-page use. A zero recommendation means SHARP. Without a profile, automatic gaze and signature layers default to 58.3% and 63.9% of depth.
+Both v1 and v2 profiles load before opening the engine. Symlinks are rejected. Strict mode checks the GGUF digest. The loader sets both tap layers and returns Δ* separately for per-page use. A zero recommendation means SHARP. Without a profile, automatic gaze and signature layers target 58.3% and 63.9% of depth.
+
+For the model-backed hybrid rollback tests, configure with `-DFOVEA_KV_BUILD_FAULT_TEST=ON` and run `./build/hybrid_test MODEL.gguf` with CUDA hidden. The fault hooks are compiled only into test binaries. Run `PYTHONPATH=python python -m unittest python.test_architecture python.test_profile` to exercise negative architecture and profile tests. Set `FOVEA_KV_TEST_MODEL` to a Qwen3-0.6B GGUF to include the live Python calibration test.
 
 ## Mount a page
 

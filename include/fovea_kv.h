@@ -95,7 +95,7 @@ typedef struct fovea_kv_config {
     uint32_t    n_ubatch;         /* Micro-batch size (default 256) */
     int32_t     ngl;              /* GPU offload layers (default 0 = strictly CPU-only) */
     int32_t     threads;          /* CPU threads (default 8) */
-    int32_t     gaze_layer;       /* -1 = auto round(0.583 * n_layer) -> L21/36L, L16/28L */
+    int32_t     gaze_layer;       /* -1 = global layer nearest round(0.583 * n_layer) */
     int32_t     wsig_layer;       /* -1 = auto round(0.639 * n_layer) -> L23/36L, L18/28L */
     bool        auto_evict_lru;   /* Auto-evict coldest inactive/LRU Band 1 page on pressure */
     bool        enable_taps;      /* Install read-only ggml cb_eval taps (default true) */
@@ -113,6 +113,30 @@ typedef struct fovea_kv_model_info {
     bool     memory_can_shift;
     int32_t  open_nvidia_fds;
 } fovea_kv_model_info_t;
+
+/* Additive v2 query. Bit (i % 64) of word (i / 64) marks global layer i.
+ * Byte count covers F16 attention keys and values only. Unsupported models
+ * fail during open and never produce a live handle. */
+typedef enum fovea_kv_arch_kind {
+    FOVEA_KV_PURE_GQA = 0,
+    FOVEA_KV_HYBRID_RECURRENT_ROPE = 1,
+    FOVEA_KV_HYBRID_RECURRENT_NOPE = 2,
+    FOVEA_KV_UNSUPPORTED_SWA = 3,
+    FOVEA_KV_UNSUPPORTED_RECURRENT = 4
+} fovea_kv_arch_kind_t;
+
+typedef struct fovea_kv_arch_info {
+    fovea_kv_arch_kind_t arch_kind;
+    uint32_t n_layer;
+    uint32_t n_global_attn_layers;
+    bool is_hybrid;
+    bool is_nope;
+    bool rope_bokeh_supported;
+    uint64_t kv_bytes_per_token;
+    uint64_t global_attn_mask[64];
+} fovea_kv_arch_info_t;
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_arch_info(fovea_kv_t *h, fovea_kv_arch_info_t *out);
 
 typedef struct fovea_kv_span {
     const char *label;            /* Non-empty generic span identifier */
@@ -247,10 +271,13 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_get_wsig(fovea_kv_t *h,
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_get_page_meta(fovea_kv_t *h,
                                                            const char *page_id,
                                                            fovea_kv_page_meta_t *out_meta);
+/* NoPE models require SHARP or INACTIVE with delta zero. */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_state(fovea_kv_t *h,
                                                        const char *page_id,
                                                        fovea_kv_page_mode_t mode,
                                                        int32_t rope_delta);
+/* CKVP0001 lacks relocation tokens. Save, load and isolated encode
+ * return FOVEA_KV_ERR_INVALID_ARG for recurrent hybrids. */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_save_ckvp(fovea_kv_t *h,
                                                        const char *page_id,
                                                        const char *path);

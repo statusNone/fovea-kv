@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 1.1.0 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)
@@ -84,6 +84,10 @@ target_compile_options(fovea_kv PRIVATE
     -frandom-seed=fovea_kv_core_v1
 )
 target_link_options(fovea_kv PRIVATE ${FOVEA_LINK_FLAGS})
+if(UNIX AND NOT APPLE)
+    target_link_options(fovea_kv PRIVATE "-Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/exports.map")
+    set_property(TARGET fovea_kv APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/exports.map")
+endif()
 target_link_libraries(fovea_kv PRIVATE
     ${LLAMA_LIB}
     ${GGML_LIB}
@@ -137,24 +141,20 @@ set_target_properties(fovea_kv_selftest PROPERTIES
 
 # 4. Optional isolated fault-injection multi-victim rollback test (OFF by default; never touches libfovea_kv.so!)
 if(FOVEA_KV_BUILD_FAULT_TEST)
-    add_executable(fovea_kv_rollback_test
-        src/fovea_kv_core.cpp
-        tests/fovea_kv_rollback_test.cpp
-    )
-    target_include_directories(fovea_kv_rollback_test PRIVATE
+    add_library(fovea_fault_core STATIC src/fovea_kv_core.cpp)
+    target_include_directories(fovea_fault_core PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${LLAMA_INCLUDE_DIR}
         ${GGML_INCLUDE_DIR}
     )
-    target_compile_definitions(fovea_kv_rollback_test PRIVATE
+    target_compile_definitions(fovea_fault_core PRIVATE
         FOVEA_KV_ENABLE_FAULT_INJECTION=1
     )
-    target_compile_options(fovea_kv_rollback_test PRIVATE
+    target_compile_options(fovea_fault_core PRIVATE
         ${FOVEA_COMMON_FLAGS}
-        -frandom-seed=fovea_kv_rollback_test_v1
+        -frandom-seed=fovea_fault_core_v1
     )
-    target_link_options(fovea_kv_rollback_test PRIVATE ${FOVEA_LINK_FLAGS})
-    target_link_libraries(fovea_kv_rollback_test PRIVATE
+    target_link_libraries(fovea_fault_core PRIVATE
         ${LLAMA_LIB}
         ${GGML_LIB}
         ${GGML_BASE_LIB}
@@ -162,9 +162,14 @@ if(FOVEA_KV_BUILD_FAULT_TEST)
         pthread
         m
     )
-    set_target_properties(fovea_kv_rollback_test PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    )
+    foreach(test IN ITEMS fovea_kv_rollback_test hybrid_test)
+        add_executable(${test} tests/${test}.cpp)
+        target_include_directories(${test} PRIVATE ${CMAKE_SOURCE_DIR}/include ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+        target_compile_options(${test} PRIVATE ${FOVEA_COMMON_FLAGS})
+        target_compile_definitions(${test} PRIVATE FOVEA_KV_ENABLE_FAULT_INJECTION=1)
+        target_link_options(${test} PRIVATE ${FOVEA_LINK_FLAGS})
+        target_link_libraries(${test} PRIVATE fovea_fault_core)
+    endforeach()
 endif()
 
 # Install rules & pkg-config metadata
@@ -191,6 +196,10 @@ install(FILES "${CMAKE_BINARY_DIR}/fovea-kv.pc"
 
 include(CTest)
 if(BUILD_TESTING)
+    if(FOVEA_KV_BUILD_FAULT_TEST AND DEFINED ENV{FOVEA_KV_TEST_HYBRID})
+        add_test(NAME hybrid COMMAND hybrid_test "$ENV{FOVEA_KV_TEST_HYBRID}")
+        set_tests_properties(hybrid PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+    endif()
     add_executable(fovea_profile_test tests/profile_test.cpp)
     target_compile_options(fovea_profile_test PRIVATE ${FOVEA_COMMON_FLAGS})
     target_link_libraries(fovea_profile_test PRIVATE fovea_kv)

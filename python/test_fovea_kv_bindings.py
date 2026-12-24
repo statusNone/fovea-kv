@@ -9,7 +9,7 @@ Runs on FOVEA_KV_TEST_MODEL (defaulting to pinned Qwen3-0.6B-Q8_0.gguf, 28L -> a
   - B4: Checked CLI integer parsing in fovea-kv-daemon rejecting overflow/negative/out-of-range with rc=2
   - B5: Fresh fovea_kv_last_error() on early INVALID_ARG, whitespace/control/invalid-UTF-8 page_id rejection,
         and finite vs non-finite temperature status codes
-  - 0 open NVIDIA FDs, ZERO assert(), ZERO __pycache__.
+  - 0 open NVIDIA FDs, ZERO __pycache__.
 """
 
 from __future__ import annotations
@@ -92,6 +92,10 @@ def _forge_ckvp_ntokens(src_path: Path, dst_path: Path, forged_n_tokens: int) ->
 
 def _exercise_client(client: Any, tag: str, ckvp_tmp: Path, errors: List[str]) -> Dict[str, Any]:
     mi = client.model_info()
+    if isinstance(client, FoveaKVDirect):
+        arch = client.arch_info()
+        _check(errors, arch["global_attn_layers"] == list(range(28)) and not arch["is_hybrid"]
+               and arch["rope_bokeh_supported"], "invalid GQA architecture")
     _check(errors, mi["n_layer"] == 28, f"{tag}: expected 28 layers, got {mi['n_layer']}")
     _check(errors, mi["resolved_gaze_layer"] == 16, f"{tag}: expected gaze_layer=16, got {mi['resolved_gaze_layer']}")
     _check(errors, mi["resolved_wsig_layer"] == 18, f"{tag}: expected wsig_layer=18, got {mi['resolved_wsig_layer']}")

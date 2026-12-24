@@ -19,6 +19,7 @@ struct GazeSnapshot {
 
 // Only attached to a private calibration handle. Empty vectors disable collection.
 struct LayerSweep {
+    bool check_state = false, state_verified = false;
     std::vector<GazeSnapshot> gaze;
     std::vector<std::vector<double>> sums;
     std::vector<size_t> counts;

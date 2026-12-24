@@ -40,6 +40,14 @@ fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut kv = FoveaKv::open(&cfg)?;
     let info = kv.model_info()?;
+    let arch = kv.arch_info()?;
+    if arch.kind() != fovea_kv::ArchKind::PureGqa
+        || arch.is_hybrid
+        || !arch.rope_bokeh_supported
+        || !arch.global_attn_layers().eq(0..28)
+    {
+        return Err("invalid GQA architecture".into());
+    }
     if info.n_layer != 28 || info.resolved_gaze_layer != 16 || info.resolved_wsig_layer != 18 {
         return Err(format!("Unexpected 0.6B auto-depth: {:?}", info).into());
     }

@@ -26,3 +26,4 @@ __pycache__/
 artifacts/*.json
 *.ckvp
 *.tmp
+Cargo.lock
