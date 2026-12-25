@@ -180,6 +180,7 @@ pub mod sys {
         ) -> c_int;
         pub fn fovea_kv_close(h: *mut fovea_kv_handle);
         pub fn fovea_kv_last_error(h: *mut fovea_kv_handle) -> *const c_char;
+        pub fn fovea_kv_swa_info(h: *mut fovea_kv_handle, window: *mut u32) -> c_int;
         pub fn fovea_kv_arch_info(h: *mut fovea_kv_handle, out: *mut fovea_kv_arch_info_t) -> c_int;
         pub fn fovea_kv_model_info(h: *mut fovea_kv_handle, out: *mut fovea_kv_model_info_t) -> c_int;
         pub fn fovea_kv_set_sinks_text(
@@ -505,6 +506,7 @@ pub enum ArchKind {
     HybridRecurrentNope,
     UnsupportedSwa,
     UnsupportedRecurrent,
+    SwaGlobal,
     Unknown(i32),
 }
 
@@ -518,6 +520,7 @@ impl ArchInfo {
             2 => ArchKind::HybridRecurrentNope,
             3 => ArchKind::UnsupportedSwa,
             4 => ArchKind::UnsupportedRecurrent,
+            5 => ArchKind::SwaGlobal,
             code => ArchKind::Unknown(code),
         }
     }
@@ -625,6 +628,12 @@ impl FoveaKv {
             status: Status::from(rc),
             message: msg,
         })
+    }
+
+    pub fn swa_info(&self) -> Result<u32, FoveaKvError> {
+        let mut window = 0;
+        self.check(unsafe { sys::fovea_kv_swa_info(self.handle, &mut window) })?;
+        Ok(window)
     }
 
     pub fn arch_info(&self) -> Result<ArchInfo, FoveaKvError> {

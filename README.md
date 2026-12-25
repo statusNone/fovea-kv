@@ -1,6 +1,6 @@
-# fovea-kv v2.0.0
+# fovea-kv v2.1.0
 
-Mount text pages in a running `llama.cpp` context without putting page text in the query. The C++20 driver exposes a C11 ABI with Rust and Python bindings. Version 2 adds global attention on recurrent hybrids while retaining all 33 ABI v1 functions and all existing struct layouts.
+Mount text pages in a running `llama.cpp` context without putting page text in the query. The C++20 driver exposes a C11 ABI with Rust and Python bindings. Version 2.1 adds interleaved sliding-window and global attention. All 34 v2.0 functions and their struct layouts remain available at ABI version 1.
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
@@ -22,7 +22,7 @@ Mount text pages in a running `llama.cpp` context without putting page text in t
 
 The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA supports model-bound `CKVP0001` snapshots. Hybrid save, load and isolated encode return `FOVEA_KV_ERR_INVALID_ARG` because this format lacks the tokens needed to relocate a page.
 
-## Global-only VIP lane for recurrent hybrids
+## Recurrent hybrids
 
 The driver uses stock public `llama.h` and requires no fork or patches. Each hybrid page is encoded with the pinned sinks on a separate sequence. The pool keeps its global K/V cells and token IDs. A mount restores the post-sink recurrent state with a reusable host `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` snapshot. The live query can attend to the pages without inheriting their DeltaNet, GDP or Mamba state.
 
@@ -85,9 +85,15 @@ These are trial-level comparisons paired by model, memory pair and orientation. 
 - On Qwen3-32B the order reverses relative to the 36-layer models. `W_sig` peaks early at L26 (40.6% of 64 layers) and gaze peaks deep at L52 (81.2%).
 - Δ* varies non-monotonically with RoPE base. Mistral-Small-24B at 100M peaked at +256, the same gap as Llama-3.1-8B at 500K.
 
-### Unsupported layouts
+## Sliding-window and global attention
 
-Sliding-window attention, including mixed SWA/global models, and purely recurrent models fail at open. The calibration CLI returns status 1 with `compatible=false` and publishes no profile. The architecture tests use tiny Gemma-2 and Mamba fixtures to exercise both paths.
+For Gemma 2 and Muse Glimmer, Band 1 keeps the keys and values from every attention layer. Page encoding uses the current sink prefix and retains only the page rows. The global-layer mask identifies eligible gaze layers. Signature calibration can use residuals from either layer type. Pure recurrent models, sliding-only layouts and unknown window patterns fail closed.
+
+Call `fovea_kv_swa_info(h, &window)` in C or `swa_info()` in Python and Rust to read the model window. A zero value means ordinary context limits apply. On SWA, the driver conservatively keeps the entire logical layout, including sinks, pages, gaps, HUD and stream, **strictly below the window**. This reserves the next position used by the upstream allocator when deciding whether to reuse a cell. Mount, append and generation reject oversized requests with `FOVEA_KV_ERR_INVALID_ARG`. Generation checks the requested token budget before decoding.
+
+SWA handles default to SHARP pagination. Loading an SWA profile checks its full GGUF digest and records the calibrated gap in the process, keyed by digest and selected layers. Opening a matching handle snapshots that policy. A positive gap requires exact +16 reference logits on both the first post-gap token and its continuation, conserved attention, and correct greedy conflict recall in both orientations with an improvement over SHARP. Global NoPE and failed optical gates use `nope_paginate`. Each mount checks the requested delta and window again.
+
+On Gemma-2-2B-it Q6_K, full-layer Band 1 improved first-value retrieval from **3/24 closed-book to 24/24 SHARP**. The calibrated +2048 gap improved conflict recall from **21/32 to 32/32**. The flagship Muse Glimmer and Qwen4 tap results are source audits pending live validation. [Release verification](build/verification.md)
 
 ## Build and calibrate
 

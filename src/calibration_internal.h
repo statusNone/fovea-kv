@@ -25,6 +25,8 @@ struct LayerSweep {
     std::vector<size_t> counts;
 };
 
+void remember_swa_profile(const std::string &digest, int gaze, int signature, int delta);
+int swa_profile_delta(const std::string &digest, int gaze, int signature);
 llama_model *attach_sweep(fovea_kv_t *h, LayerSweep &sweep, std::string &digest);
 bool model_digest(const char *path, std::array<uint8_t, 32> &sha, uint64_t &size, std::string &error,
                   bool allow_cache);

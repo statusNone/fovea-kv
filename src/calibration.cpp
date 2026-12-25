@@ -87,7 +87,7 @@ static bool hold_key(ggml_tensor *t, bool ask, void *data) noexcept {
 }
 
 double reference_error(llama_model *model, int threads, llama_token page, llama_token query, int delta,
-                       const std::vector<float> &actual, llama_token sink) {
+                       const std::vector<float> &actual, llama_token sink, bool continuation = false) {
     bool held = false;
     auto cp = llama_context_default_params();
     cp.cb_eval = hold_key;
@@ -147,6 +147,7 @@ double reference_error(llama_model *model, int threads, llama_token page, llama_
         decode(0, page, false);
         if (delta) llama_memory_seq_add(mem, 0, 0, 1, delta);
         decode(1 + delta, query, true);
+        if (continuation) decode(2 + delta, query, true);
         require(!delta || held, "missing reference key shift");
     }
     const float *ref = llama_get_logits_ith(ctx.get(), -1);
@@ -228,7 +229,8 @@ class Probes {
         require(layout.is_hybrid || (info.memory_can_shift &&
                 (rope == LLAMA_ROPE_TYPE_NORM || rope == LLAMA_ROPE_TYPE_NEOX)),
                 "unsupported position encoding");
-        set(report, "arch_kind", json_string(!layout.is_hybrid ? "PURE_GQA" :
+        const int window = llama_model_n_swa(model);
+        set(report, "arch_kind", json_string(window ? "SWA_GLOBAL" : !layout.is_hybrid ? "PURE_GQA" :
             layout.is_nope ? "HYBRID_RECURRENT_NOPE" : "HYBRID_RECURRENT_ROPE"));
         set(report, "kv_bytes_per_token", json_integer(layout.kv_bytes_per_token));
         set(report, "n_global_attn_layers", json_integer(layout.n_global_attn_layers));
@@ -239,7 +241,7 @@ class Probes {
         set(report, "bokeh_mode", json_string(layout.is_nope ? "nope_paginate" : "rope"));
         set(report, "bokeh_supported", json_boolean(layout.rope_bokeh_supported));
         int train = llama_model_n_ctx_train(model);
-        context = std::min(train, 4096);
+        context = std::min(train, window ? std::min(4096, window) : 4096);
         auto arch = metadata(model, "general.architecture");
         auto freq = metadata(model, arch + ".rope.freq_base");
         if (!freq.empty()) {
@@ -263,7 +265,7 @@ class Probes {
         set(report, "rope_freq_base", layout.is_nope ? json_null() : json_real(base));
         set(report, "rope_freq_scale", layout.is_nope ? json_null() : json_real(scale));
         set(report, "rope_scaling", json_string(scaling.empty() ? "none" : scaling.c_str()));
-        set(report, "sliding_window", json_integer(0));
+        set(report, "sliding_window", json_integer(window));
         set(report, "recurrent", json_false());
         set(report, "hybrid", json_boolean(layout.is_hybrid));
         if (arch == "dory2") {
@@ -272,7 +274,7 @@ class Probes {
         }
     }
 
-    void parity(int threads) {
+    bool parity(int threads) {
         std::vector<const char *> words;
         for (auto word : {"cat", "yes", "a", "b", "1", "2", ".", "?"}) {
             if (tokens(word).size() == 1)
@@ -286,7 +288,7 @@ class Probes {
             check(fovea_kv_set_sinks_text(h, words[1], nullptr));
             sweep.check_state = true;
         }
-        for (int delta : {0, 16}) {
+        auto run = [&](int delta) {
             const int gap = layout.is_nope ? 0 : delta;
             sweep.state_verified = false;
             mount("page", words[0], gap);
@@ -306,14 +308,35 @@ class Probes {
                 reference_error(model, threads, tokens(words[0])[0], tokens(words[1])[0], delta, actual, tokens(words[1])[0]);
             set(report, delta ? (layout.is_nope ? "gap16_logit_error" : "bokeh16_logit_error") : "sharp_logit_error", json_real(err));
             require(err == 0, "logit parity failed");
+            if (delta && llama_model_n_swa(model) && !layout.is_nope) {
+                check(fovea_kv_stream_append(h, words[1], nullptr, nullptr));
+                auto next = reference_error(model, threads, tokens(words[0])[0], tokens(words[1])[0],
+                                            delta, logits(), tokens(words[1])[0], true);
+                set(report, "bokeh16_continuation_error", json_real(next));
+                require(next == 0, "post-shift continuation parity failed");
+            }
             require(!layout.is_hybrid || sweep.state_verified, "missing recurrent verification");
             reset();
+        };
+        run(0);
+        const bool swa = llama_model_n_swa(model) > 0;
+        if (swa && layout.is_nope) return false;
+        const double sharp_conservation = conservation;
+        try {
+            run(16);
+        } catch (const std::runtime_error &e) {
+            if (!swa) throw;
+            set(report, "bokeh_rejection", json_string(e.what()));
+            reset();
+            conservation = sharp_conservation;
+            return false;
         }
         if (layout.is_hybrid) {
             sweep.check_state = false;
             set(report, "recurrent_state_bleed", json_real(0));
             check(fovea_kv_set_sinks_text(h, "Reference entries:\n", nullptr));
         }
+        return !layout.is_nope;
     }
 
     void needle() {
@@ -476,6 +499,29 @@ class Probes {
         reset();
     }
 
+    // Reverse the old and new values. Neither value nor its token identity
+    // alone should explain a win in both orientations.
+    int conflict(int delta) {
+        const char *prompt = "The current code is";
+        auto prefix = tokens(prompt);
+        auto red = tokens("The current code is red"), blue = tokens("The current code is blue");
+        require(red.size() == prefix.size() + 1 && blue.size() == prefix.size() + 1 &&
+                std::equal(prefix.begin(), prefix.end(), red.begin()) &&
+                std::equal(prefix.begin(), prefix.end(), blue.begin()), "unstable conflict tokenization");
+        int wins = 0;
+        for (int i = 0; i < 2; ++i) {
+            mount("old", i ? "The code is red.\n" : "The code is blue.\n", delta);
+            mount("new", i ? "The code is blue.\n" : "The code is red.\n");
+            probe(prompt, 2);
+            auto scores = logits();
+            const int greedy = int(std::max_element(scores.begin(), scores.end()) - scores.begin());
+            wins += greedy == (i ? blue.back() : red.back());
+            reset();
+        }
+        set(report, delta ? "conflict_wins" : "sharp_conflict_wins", json_integer(wins));
+        return wins;
+    }
+
     void primacy() {
         for (auto id : {"a", "b", "c"})
             mount(id, "A plain sheet of paper.\n");
@@ -503,13 +549,31 @@ class Probes {
         model = attach_sweep(h, sweep, digest);
         set(report, "gguf_sha256", json_string(digest.c_str()));
         architecture();
-        parity(threads);
+        const bool swa = llama_model_n_swa(model) > 0;
+        bool optics = parity(threads);
         needle();
         semantics();
-        if (layout.is_nope) {
+        if (swa && optics) {
+            double sharp_conservation = conservation;
+            try {
+                bokeh();
+                int candidate = json_integer_value(json_object_get(report, "recommended_bokeh_delta"));
+                const int flat = conflict(0);
+                optics = candidate > 0 && conflict(candidate) == 2 && flat < 2;
+                if (!optics) set(report, "bokeh_rejection", json_string("conflict gate failed"));
+            } catch (const std::runtime_error &e) {
+                reset();
+                optics = false;
+                set(report, "bokeh_rejection", json_string(e.what()));
+            }
+            if (!optics) conservation = sharp_conservation;
+        }
+        if (!optics) {
+            set(report, "bokeh_supported", json_false());
+            set(report, "bokeh_mode", json_string("nope_paginate"));
             set(report, "recommended_bokeh_delta", json_integer(0));
             set(report, "bokeh_sweep", json_array());
-        } else bokeh();
+        } else if (!swa) bokeh();
         set(report, "bokeh_delta", json_incref(json_object_get(report, "recommended_bokeh_delta")));
         primacy();
         check(fovea_kv_model_info(h, &info));
@@ -687,7 +751,8 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
     integer(obj, "n_head_kv", 1, heads);
     int train = integer(obj, "n_ctx_train", 256, INT32_MAX);
     int ctx = integer(obj, "n_ctx", 256, std::min(train, 4096));
-    const bool no_freq = !legacy && string_field(obj, "arch_kind") == "HYBRID_RECURRENT_NOPE";
+    const bool no_freq = !legacy && (string_field(obj, "arch_kind") == "HYBRID_RECURRENT_NOPE" ||
+        (string_field(obj, "arch_kind") == "SWA_GLOBAL" && string_field(obj, "architecture") == "muse-glimmer"));
     double base = 0;
     if (no_freq) {
         require(json_is_null(json_object_get(obj, "rope_freq_base")) &&
@@ -697,22 +762,29 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
         number(json_object_get(obj, "rope_freq_scale"), 1e-38, 1e38);
     }
     integer(obj, "open_nvidia_fds", 0, 0);
-    integer(obj, "sliding_window", 0, 0);
+    const int window = integer(obj, "sliding_window", 0, legacy ? 0 : INT32_MAX);
     auto *hybrid = json_object_get(obj, "hybrid");
     require(json_is_false(json_object_get(obj, "recurrent")) && json_is_boolean(hybrid) &&
             (!legacy || json_is_false(hybrid)), "unsupported architecture");
-    bool nope = false;
+    bool nope = false, paginate = false;
     if (!legacy) {
         auto kind = string_field(obj, "arch_kind");
-        nope = kind == "HYBRID_RECURRENT_NOPE";
-        require(kind == "PURE_GQA" || kind == "HYBRID_RECURRENT_ROPE" || nope, "unknown architecture");
-        require(json_is_true(hybrid) == (kind != "PURE_GQA") &&
-                string_field(obj, "bokeh_mode") == (nope ? "nope_paginate" : "rope") &&
-                json_object_get(obj, "bokeh_supported") == json_boolean(!nope) &&
+        nope = no_freq;
+        paginate = nope || (window && d == 0);
+        if (window && !paginate) {
+            number(json_object_get(obj, "bokeh16_continuation_error"), 0, 0);
+            integer(obj, "conflict_wins", 2, 2);
+            integer(obj, "sharp_conflict_wins", 0, 1);
+        }
+        require((kind == "SWA_GLOBAL") == (window > 0) && (!window || ctx <= window), "invalid sliding window");
+        require(kind == "PURE_GQA" || kind == "HYBRID_RECURRENT_ROPE" || nope || kind == "SWA_GLOBAL", "unknown architecture");
+        require(json_is_true(hybrid) == (kind == "HYBRID_RECURRENT_ROPE" || kind == "HYBRID_RECURRENT_NOPE") &&
+                string_field(obj, "bokeh_mode") == (paginate ? "nope_paginate" : "rope") &&
+                json_object_get(obj, "bokeh_supported") == json_boolean(!paginate) &&
                 integer(obj, "bokeh_delta", 0, FOVEA_KV_MAX_BOKEH_DELTA) == d, "inconsistent architecture");
         int count = integer(obj, "n_global_attn_layers", 1, n);
         auto *ids = json_object_get(obj, "global_attn_layers");
-        require(json_array_size(ids) == size_t(count) && (json_is_true(hybrid) || count == n),
+        require(json_array_size(ids) == size_t(count) && (window ? count < n : json_is_true(hybrid) || count == n),
                 "wrong global count");
         integer(obj, "kv_bytes_per_token", 1, INT32_MAX);
         int prev = -1;
@@ -726,21 +798,23 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
             prev = layer;
         }
         if (json_is_true(hybrid)) number(json_object_get(obj, "recurrent_state_bleed"), 0, 0);
-        if (nope) require(!d && json_is_array(json_object_get(obj, "bokeh_sweep")) &&
+        if (paginate) require(!d && json_is_array(json_object_get(obj, "bokeh_sweep")) &&
                           !json_array_size(json_object_get(obj, "bokeh_sweep")), "invalid NoPE sweep");
     }
     for (auto key : {"sharp_logit_error", nope ? "gap16_logit_error" : "bokeh16_logit_error"})
-        require(number(json_object_get(obj, key), 0, legacy ? 0.01 : 0) < 0.01, "failed parity");
+        if (!(window && paginate && std::strcmp(key, "sharp_logit_error")))
+            require(number(json_object_get(obj, key), 0, legacy ? 0.01 : 0) < 0.01, "failed parity");
     number(json_object_get(obj, "conservation_error"), 0, tolerance);
     double depth = number(json_object_get(obj, "peak_gaze_depth"), 0, 1);
     if (std::abs(depth - double(g) / n) > tolerance ||
         peak_index(json_object_get(obj, "per_layer_gaze"), n, false) != g ||
         peak_index(json_object_get(obj, "per_layer_wsig_margin"), n, true) != w ||
-        (!nope && select_shift(json_object_get(obj, "bokeh_sweep"), ctx, base,
+        (!paginate && select_shift(json_object_get(obj, "bokeh_sweep"), ctx, base,
                                integer(obj, "bokeh_tokens", 3, ctx)) != d))
         return FOVEA_KV_ERR_CORRUPT;
     validate_slots(obj);
-    if (strict_hash) {
+    if (strict_hash || window) {
+        if (!cfg->model_path || !*cfg->model_path) return FOVEA_KV_ERR_INVALID_ARG;
         std::array<uint8_t, 32> digest{};
         uint64_t size;
         std::string error;
@@ -751,6 +825,7 @@ fovea_kv_status_t fovea_kv_load_profile(const char *path, bool strict_hash, fove
                 return FOVEA_KV_ERR_CORRUPT;
         }
     }
+    if (window) remember_swa_profile(std::string(hash), g, w, d);
     cfg->gaze_layer = g;
     cfg->wsig_layer = w;
     *delta = d;

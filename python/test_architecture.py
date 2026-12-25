@@ -11,7 +11,7 @@ import unittest
 from fovea_kv import DEFAULT_LIB_PATH, FoveaKVDirect, FoveaKVError
 
 
-def fixture(path, arch):
+def fixture(path, arch, period=None):
     def string(value):
         return struct.pack("<Q", len(value)) + value.encode("ascii")
 
@@ -26,6 +26,8 @@ def fixture(path, arch):
     layers = {"attn_norm.weight": (32,)}
     if arch == "gemma2":
         parameters["attention.sliding_window"] = 128
+        if period is not None:
+            parameters["attention.sliding_window_pattern"] = period
         for name in ["attn_q", "attn_k", "attn_v", "attn_output"]:
             layers[name + ".weight"] = (32, 32)
         for name in ["post_attention_norm", "ffn_norm", "post_ffw_norm"]:
@@ -59,10 +61,12 @@ def fixture(path, arch):
 class ArchitectureTests(unittest.TestCase):
     def test_unsupported(self):
         with tempfile.TemporaryDirectory() as folder:
-            for arch, reason in [("gemma2", "sliding-window"), ("mamba", "pure recurrent")]:
+            for arch, period, reason in [("gemma2", 0, "unsupported attention layout"),
+                                         ("gemma2", 2, "lacks a tokenizer"),
+                                         ("mamba", None, "pure recurrent")]:
                 with self.subTest(arch=arch):
                     model = Path(folder) / (arch + ".gguf")
-                    fixture(model, arch)
+                    fixture(model, arch, period)
                     cli = DEFAULT_LIB_PATH.resolve().with_name("fovea-calibrate")
                     run = subprocess.run([cli, model, "--json"], capture_output=True, cwd=folder)
                     self.assertEqual(run.returncode, 1, run.stderr)

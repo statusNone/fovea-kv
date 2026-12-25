@@ -49,6 +49,7 @@ class ArchKind(IntEnum):
     PURE_GQA = 0
     HYBRID_RECURRENT_ROPE = 1
     HYBRID_RECURRENT_NOPE = 2
+    SWA_GLOBAL = 5
     UNSUPPORTED_SWA = 3
     UNSUPPORTED_RECURRENT = 4
 
@@ -259,6 +260,8 @@ def _bind_lib(lib_path: Path) -> ctypes.CDLL:
     lib.fovea_kv_close.restype = None
     lib.fovea_kv_last_error.argtypes = [ctypes.c_void_p]
     lib.fovea_kv_last_error.restype = ctypes.c_char_p
+    lib.fovea_kv_swa_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    lib.fovea_kv_swa_info.restype = ctypes.c_int
     lib.fovea_kv_arch_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CArchInfo)]
     lib.fovea_kv_arch_info.restype = ctypes.c_int
     lib.fovea_kv_model_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(_CModelInfo)]
@@ -508,6 +511,11 @@ class FoveaKVDirect:
 
     def abi_version(self) -> int:
         return int(self._lib.fovea_kv_abi_version())
+
+    def swa_info(self) -> int:
+        window = ctypes.c_uint32()
+        self._check(self._lib.fovea_kv_swa_info(self._h, ctypes.byref(window)))
+        return window.value
 
     def arch_info(self) -> Dict[str, Any]:
         a = _CArchInfo()

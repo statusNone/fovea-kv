@@ -1021,6 +1021,9 @@ static TokenByteSpans tokenize_with_utf8_spans(const llama_vocab *vocab, const s
 
 struct TapContext {
     LayerSweep *sweep = nullptr;
+    std::vector<uint8_t> sliding;
+    bool multi_stream = false;
+    uint32_t mask_probe_layer = 0;
     uint32_t loop_start = 0, loop_size = 0, loops = 1;
 
     // Last-loop KV slots inside the loop already use physical indices.
@@ -1056,20 +1059,41 @@ struct TapContext {
         uint32_t phys_cell = 0u;
         llama_pos logical_pos = 0;
         int32_t adj = 0;
+        uint32_t swa_cell = 0;
     };
     bool bridge_pos_active = false;
     int32_t bridge_pos_val = 0;
     bool bridge_pos_applied = false;
     const struct ggml_tensor *bridge_pos_last_src1 = nullptr;
     std::vector<PendingKShiftCancel> pending_k_shift_cancel;
-    bool k_shift_applied = false;
-    const struct ggml_tensor *k_shift_last_src1 = nullptr;
+    unsigned k_shift_applied = 0;
+    std::array<const ggml_tensor *, 2> k_shift_last_src1{};
+    int64_t bridge_swa_cell = -1;
+
+    // Cache updates can reuse the same input tensor address for the two
+    // graphs. Resolve the actual KV layer via the destination buffer.
+    int cache_kind(const ggml_tensor *root) const {
+        if (sliding.empty()) return 0;
+        while (root && root->view_src) root = root->view_src;
+        uint32_t layer = 0;
+        if (!root || !parse_layer_suffix(root->name, "cache_k_l", layer) || layer >= sliding.size())
+            return -1;
+        return sliding[layer] ? 1 : 0;
+    }
+
+    void finish_shift() {
+        if (!k_shift_applied) return;
+        if (!sliding.empty() && k_shift_applied != 3)
+            set_cb_error("incomplete interleaved KV shift");
+        pending_k_shift_cancel.clear();
+        k_shift_applied = 0;
+    }
     std::vector<int32_t> tmp_k_shift;
 
     void clear_k_shift_cancel_all() noexcept {
         pending_k_shift_cancel.clear();
         k_shift_applied = false;
-        k_shift_last_src1 = nullptr;
+        k_shift_last_src1.fill(nullptr);
     }
 
     void prune_k_shift_cancel_ge(llama_pos p_min) noexcept {
@@ -1161,6 +1185,7 @@ struct TapContext {
         last_sem_seen = false;
         last_final_seen = false;
         got_k_idxs = false;
+        bridge_swa_cell = -1;
         last_k_idxs.clear();
         got_kq_mask_l0 = false;
         last_unmasked_cells.clear();
@@ -1199,7 +1224,7 @@ static bool aggregate_gaze_cells(
     uint32_t n_head,
     uint32_t n_kv_stride,
     uint32_t n_kv_active,
-    bool unified_pool_mode,
+    bool unified_pool_mode, bool sparse_selection,
     const std::vector<std::vector<uint32_t>> &hud_cells,
     const std::vector<std::vector<uint32_t>> &page_cells,
     const float *kq_mask_row,
@@ -1220,7 +1245,7 @@ static bool aggregate_gaze_cells(
                     err = std::string("out-of-bounds physical ") + kind + " cell at idx=" + std::to_string(gi);
                     return false;
                 }
-                if (kq_mask_row != nullptr) {
+                if (kq_mask_row != nullptr && !sparse_selection) {
                     const float mv = kq_mask_row[c];
                     if (!std::isfinite(mv) || mv < -1e9f) {
                         err = std::string("physical ") + kind + " cell masked out in kq_mask at idx=" + std::to_string(gi);
@@ -1335,19 +1360,21 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
             /* 2. Cancel redundant K-shift on already-rotated bridged cell during build_graph_shift */
             if (!st->pending_k_shift_cancel.empty() && t->op == GGML_OP_ROPE &&
                 t->src[0] != nullptr && std::strncmp(t->src[0]->name, "cache_k_l", 9) == 0 &&
-                t->src[1] != nullptr && t->src[1]->type == GGML_TYPE_I32 && t->src[1]->ne[0] > 0 &&
-                t->src[1] != st->k_shift_last_src1) {
+                t->src[1] != nullptr && t->src[1]->type == GGML_TYPE_I32 && t->src[1]->ne[0] > 0) {
+                const int kind = st->cache_kind(t->src[0]);
+                if (kind < 0) { st->set_cb_error("unknown shifted cache layer"); return false; }
+                if (t->src[1] == st->k_shift_last_src1[kind]) return false;
                 const size_t n_cells = static_cast<size_t>(t->src[1]->ne[0]);
                 st->tmp_k_shift.resize(n_cells);
                 ggml_backend_tensor_get(t->src[1], st->tmp_k_shift.data(), 0, n_cells * sizeof(int32_t));
                 for (const auto &e : st->pending_k_shift_cancel) {
-                    if (static_cast<size_t>(e.phys_cell) < n_cells) {
-                        st->tmp_k_shift[e.phys_cell] += e.adj;
-                    }
+                    const auto cell = kind ? e.swa_cell : e.phys_cell;
+                    if (cell >= n_cells) { st->set_cb_error("shift cell outside cache"); return false; }
+                    st->tmp_k_shift[cell] += e.adj;
                 }
                 ggml_backend_tensor_set(t->src[1], st->tmp_k_shift.data(), 0, n_cells * sizeof(int32_t));
-                st->k_shift_last_src1 = t->src[1];
-                st->k_shift_applied = true;
+                st->k_shift_last_src1[kind] = t->src[1];
+                st->k_shift_applied |= 1u << kind;
             }
         }
 
@@ -1356,8 +1383,24 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
             return false;
         }
 
-        if (st->capture_k_idxs && !st->got_k_idxs && t->op == GGML_OP_SET_ROWS &&
-            t->src[1] != nullptr && std::strstr(t->src[1]->name, "attn_inp_k_idxs") != nullptr) {
+        // The two interleaved caches label their index tensors identically.
+        // Identify the physical layer from the destination of the row write.
+        if (st->capture_k_idxs && t->op == GGML_OP_SET_ROWS && t->src[1] &&
+            std::strstr(t->src[1]->name, "attn_inp_k_idxs")) {
+            const int kind = st->cache_kind(t->view_src);
+            if (kind < 0) return false;
+            if (kind == 1) {
+                if (!st->bridge_pos_active || st->bridge_swa_cell >= 0) return false;
+                if (ask) return true;
+                auto *idx = t->src[1];
+                if (idx->type != GGML_TYPE_I64 || idx->ne[0] != 1) {
+                    st->set_cb_error("unexpected sliding cache bridge index");
+                    return true;
+                }
+                ggml_backend_tensor_get(idx, &st->bridge_swa_cell, 0, sizeof(int64_t));
+                return true;
+            }
+            if (st->got_k_idxs) return false;
             if (ask) return true;
             const struct ggml_tensor *idx_t = t->src[1];
             if (idx_t->type != GGML_TYPE_I64 || idx_t->ne[0] <= 0) {
@@ -1381,8 +1424,9 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
 
         uint32_t lid = 0;
         if ((st->capture_gaze || st->capture_kq_mask_l0) && parse_layer_suffix(t->name, "kq_soft_max-", lid)) {
-            if (!st->physical(lid, false)) return false;
-            const bool want_mask_probe = (st->capture_kq_mask_l0 && !st->got_kq_mask_l0 && lid == 0u);
+            if (!st->physical(lid, false) ||
+                (!st->sliding.empty() && (lid >= st->sliding.size() || st->sliding[lid]))) return false;
+            const bool want_mask_probe = (st->capture_kq_mask_l0 && !st->got_kq_mask_l0 && lid == st->mask_probe_layer);
             const bool sweep = st->sweep && lid < st->sweep->gaze.size();
             const bool want_gaze = st->capture_gaze && (sweep || lid == st->gaze_layer);
             if (!want_mask_probe && !want_gaze) return false;
@@ -1448,7 +1492,7 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                     }
                 }
                 std::string aerr;
-                if (!aggregate_gaze_cells(dst, ne2, ne0, st->cur_kv_active, st->unified_pool_mode,
+                if (!aggregate_gaze_cells(dst, ne2, ne0, st->cur_kv_active, st->unified_pool_mode, st->multi_stream,
                                           st->hud_cells, st->page_cells, mask_ptr, st->last_gaze, aerr)) {
                     st->set_cb_error(aerr.c_str());
                     return true;
@@ -1459,7 +1503,7 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
         }
 
         if ((st->capture_wsig_last || st->capture_wsig_mean || st->capture_eplh) &&
-            parse_layer_suffix(t->name, "l_out-", lid)) {
+            parse_layer_suffix(t->name, st->multi_stream ? "l_last-" : "l_out-", lid)) {
             if (!st->physical(lid, true) || lid >= st->n_layer) return false;
             const bool sweep = st->sweep && lid < st->sweep->sums.size();
             const bool want_mean = st->capture_wsig_mean && (sweep || lid == st->wsig_layer);
@@ -1472,13 +1516,23 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                 st->set_cb_error("unexpected l_out tensor");
                 return true;
             }
-            const uint32_t ne1 = static_cast<uint32_t>(t->ne[1]);
-            const size_t nb1 = static_cast<size_t>(t->nb[1]);
+            const uint32_t ne1 = static_cast<uint32_t>(t->ne[st->multi_stream ? 2 : 1]);
+            const size_t nb1 = static_cast<size_t>(t->nb[st->multi_stream ? 2 : 1]);
             const size_t nbytes = static_cast<size_t>(st->n_embd) * sizeof(float);
+            auto read_row = [&](size_t off) {
+                ggml_backend_tensor_get(t, st->tmp_row.data(), off, nbytes);
+                if (!st->multi_stream) return;
+                st->tmp_f32.resize(st->n_embd);
+                for (int64_t s = 1; s < t->ne[1]; ++s) {
+                    ggml_backend_tensor_get(t, st->tmp_f32.data(), off + s * t->nb[1], nbytes);
+                    for (uint32_t d = 0; d < st->n_embd; ++d) st->tmp_row[d] += st->tmp_f32[d];
+                }
+                for (float &v : st->tmp_row) v /= t->ne[1];
+            };
             if (want_mean) {
                 if (st->tmp_row.size() != st->n_embd) st->tmp_row.assign(st->n_embd, 0.0f);
                 for (uint32_t r = 0u; r < ne1; ++r) {
-                    ggml_backend_tensor_get(t, st->tmp_row.data(), static_cast<size_t>(r) * nb1, nbytes);
+                    read_row(static_cast<size_t>(r) * nb1);
                     for (uint32_t d = 0u; d < st->n_embd; ++d) {
                         const float v = st->tmp_row[d];
                         if (!std::isfinite(v)) {
@@ -1494,8 +1548,7 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
             }
             if (want_wsig_last || want_sem || want_fin) {
                 const size_t off = static_cast<size_t>(ne1 - 1u) * nb1;
-                if (st->tmp_row.size() != st->n_embd) st->tmp_row.assign(st->n_embd, 0.0f);
-                ggml_backend_tensor_get(t, st->tmp_row.data(), off, nbytes);
+                read_row(off);
                 for (uint32_t d = 0u; d < st->n_embd; ++d) {
                     if (!std::isfinite(st->tmp_row[d])) {
                         st->set_cb_error("non-finite l_out value");
@@ -1882,6 +1935,11 @@ struct fovea_kv_handle {
         return ctx ? llama_get_logits_ith(ctx, -1) : nullptr;
     }
 
+    int32_t swa_delta = 0;
+    uint32_t swa_window = 0;
+    // llama.cpp may reclaim a cell using seq_pos_max + 1 when allocating
+    // another sequence. Reserve one position so pinned SWA rows stay live.
+    bool exceeds_window(uint64_t end) const { return swa_window && end >= swa_window; }
     fovea_kv_arch_info_t arch{};
     using State = std::vector<uint8_t>;
     State empty_state;
@@ -1893,7 +1951,7 @@ struct fovea_kv_handle {
     }
 
     void inspect_arch(const char *path) {
-        if (llama_model_n_swa(model)) throw std::invalid_argument("unsupported sliding-window attention");
+        swa_window = llama_model_n_swa(model);
         if (llama_model_is_recurrent(model)) throw std::invalid_argument("unsupported pure recurrent model");
         if (!n_layer || n_layer > 4096) throw std::invalid_argument("unsupported layer count");
         arch.n_layer = n_layer;
@@ -1939,8 +1997,36 @@ struct fovea_kv_handle {
                     arch.is_nope = !gguf_get_val_bool(meta.get(), flag);
             }
         }
+        tap.multi_stream = !std::strcmp(name, "qwen4exp");
+        if (swa_window) {
+            const bool muse = !std::strcmp(name, "muse-glimmer");
+            if (arch.is_hybrid || (!muse && std::strcmp(name, "gemma2")))
+                throw std::invalid_argument("unknown sliding-window layout");
+            arch.is_nope = muse;
+            meta.reset(gguf_init_from_file(path, {true, nullptr}));
+            if (!meta) throw std::invalid_argument("cannot inspect sliding-window pattern");
+            tap.sliding.resize(n_layer);
+            const auto key = std::string(name) + ".attention.sliding_window_pattern";
+            const auto id = gguf_find_key(meta.get(), key.c_str());
+            if (id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_ARRAY) {
+                if (gguf_get_arr_type(meta.get(), id) != GGUF_TYPE_BOOL ||
+                    gguf_get_arr_n(meta.get(), id) != n_layer)
+                    throw std::invalid_argument("invalid sliding-window pattern");
+                const auto *data = static_cast<const uint8_t *>(gguf_get_arr_data(meta.get(), id));
+                std::copy_n(data, n_layer, tap.sliding.begin());
+            } else {
+                uint32_t period = muse ? 4 : 2;
+                if (id >= 0) {
+                    if (gguf_get_kv_type(meta.get(), id) != GGUF_TYPE_UINT32)
+                        throw std::invalid_argument("invalid sliding-window period");
+                    period = gguf_get_val_u32(meta.get(), id);
+                }
+                for (uint32_t i = 0; i < n_layer; ++i)
+                    tap.sliding[i] = !period || (i + 1) % period != 0;
+            }
+        }
         arch.rope_bokeh_supported = !arch.is_nope;
-        arch.arch_kind = !arch.is_hybrid ? FOVEA_KV_PURE_GQA :
+        arch.arch_kind = swa_window ? FOVEA_KV_SWA_GLOBAL : !arch.is_hybrid ? FOVEA_KV_PURE_GQA :
                          arch.is_nope ? FOVEA_KV_HYBRID_RECURRENT_NOPE : FOVEA_KV_HYBRID_RECURRENT_ROPE;
         if (!std::strcmp(name, "dory2")) {
             tap.loop_start = value(".input_layer_count", 0);
@@ -1951,16 +2037,19 @@ struct fovea_kv_handle {
                 throw std::invalid_argument("invalid loop layout");
         }
         for (uint32_t i = 0; i < n_layer; ++i) {
+            if (!tap.sliding.empty() && tap.sliding[i]) continue;
             const auto tensor = "blk." + std::to_string(i) + ".attn_output.weight";
             if (meta && gguf_find_tensor(meta.get(), tensor.c_str()) < 0) continue;
             arch.global_attn_mask[i / 64] |= uint64_t{1} << (i % 64);
+            if (!arch.n_global_attn_layers && swa_window) tap.mask_probe_layer = i;
             ++arch.n_global_attn_layers;
         }
-        if (!arch.n_global_attn_layers || !n_head || !n_head_kv)
+        if (!arch.n_global_attn_layers || (swa_window && arch.n_global_attn_layers == n_layer) ||
+            !n_head || !n_head_kv)
             throw std::invalid_argument("unsupported attention layout");
         uint32_t k = value(".attention.key_length", n_embd / n_head);
         uint32_t v = value(".attention.value_length", k);
-        arch.kv_bytes_per_token = 2ULL * (uint64_t(k) + v) * n_head_kv * arch.n_global_attn_layers;
+        arch.kv_bytes_per_token = 2ULL * (uint64_t(k) + v) * n_head_kv * (swa_window ? n_layer : arch.n_global_attn_layers);
     }
 
     static constexpr auto partial = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
@@ -2211,7 +2300,7 @@ struct fovea_kv_handle {
                 tap.bridge_pos_val = static_cast<int32_t>(start_pos);
                 tap.bridge_pos_applied = false;
                 tap.bridge_pos_last_src1 = nullptr;
-                tap.k_shift_last_src1 = nullptr;
+                tap.k_shift_last_src1.fill(nullptr);
 
 #ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
                 if ((seq_id == 0 || seq_id == 1) && g_fovea_fault_telemetry.in_commit_remount &&
@@ -2247,11 +2336,8 @@ struct fovea_kv_handle {
                 tap.capture_eplh = false;
                 tap.capture_k_idxs = false;
                 tap.capture_kq_mask_l0 = false;
-                tap.k_shift_last_src1 = nullptr;
-                if (tap.k_shift_applied) {
-                    tap.pending_k_shift_cancel.clear();
-                    tap.k_shift_applied = false;
-                }
+                tap.k_shift_last_src1.fill(nullptr);
+                tap.finish_shift();
 
                 if (rc0 != 0) {
                     err = "hollow-gap bridge llama_process failed with rc=" + std::to_string(rc0);
@@ -2286,6 +2372,10 @@ struct fovea_kv_handle {
                     return false;
                 }
 
+                if (swa_window && (tap.bridge_swa_cell < 0 || tap.bridge_swa_cell > UINT32_MAX)) {
+                    err = "missing sliding cache bridge cell";
+                    return false;
+                }
                 const uint32_t new_cell = tap.last_k_idxs[0];
                 if (out_phys_cells != nullptr) {
                     out_phys_cells->push_back(new_cell);
@@ -2295,7 +2385,8 @@ struct fovea_kv_handle {
                  * and schedule exact -gap cancellation on build_graph_shift since K is already at start_pos. */
                 llama_memory_seq_add(mem, seq_id, batch_pos, batch_pos + 1, gap);
                 tap.pending_k_shift_cancel.push_back(
-                    TapContext::PendingKShiftCancel{new_cell, start_pos, -static_cast<int32_t>(gap)}
+                    TapContext::PendingKShiftCancel{new_cell, start_pos, -static_cast<int32_t>(gap),
+                                                    static_cast<uint32_t>(tap.bridge_swa_cell)}
                 );
                 if (only_one) return true;
                 off = 1u;
@@ -2350,7 +2441,7 @@ struct fovea_kv_handle {
                 const bool want_out = (is_last && want_last_logits && (i + 1u == chunk));
                 (void)llama_batch_ext_set_output_logits(batch, idx, want_out);
             }
-            tap.k_shift_last_src1 = nullptr;
+            tap.k_shift_last_src1.fill(nullptr);
             const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
             llama_batch_ext_free(batch);
 
@@ -2360,11 +2451,8 @@ struct fovea_kv_handle {
             tap.capture_eplh = false;
             tap.capture_k_idxs = false;
             tap.capture_kq_mask_l0 = false;
-            tap.k_shift_last_src1 = nullptr;
-            if (tap.k_shift_applied) {
-                tap.pending_k_shift_cancel.clear();
-                tap.k_shift_applied = false;
-            }
+            tap.k_shift_last_src1.fill(nullptr);
+            tap.finish_shift();
 
             if (rc != 0) {
                 err = "llama_process failed with rc=" + std::to_string(rc);
@@ -2837,7 +2925,7 @@ struct fovea_kv_handle {
         std::sort(bokeh_pages.begin(), bokeh_pages.end(), by_mount_order);
         std::sort(sharp_pages.begin(), sharp_pages.end(), by_mount_order);
 
-        uint32_t sim_pos = n_b0;
+        uint64_t sim_pos = n_b0;
         uint32_t sim_b1 = 0u;
         for (const PoolPage *p : bokeh_pages) {
             sim_pos += p->n_tokens + static_cast<uint32_t>(p->rope_delta);
@@ -2849,6 +2937,8 @@ struct fovea_kv_handle {
         }
         const uint32_t extra_hud = redecode_hud_and_stream ? static_cast<uint32_t>(hud_toks.size()) : 0u;
         const uint32_t extra_b2 = (redecode_hud_and_stream && stream_active) ? static_cast<uint32_t>(stream_toks.size()) : 0u;
+        if (exceeds_window(sim_pos + extra_hud + extra_b2))
+            throw std::invalid_argument("mounted layout exceeds sliding window");
         if (sim_pos + extra_hud + extra_b2 + 4u >= n_ctx) {
             err = "mounted layout exceeds n_ctx budget";
             return false;
@@ -3387,6 +3477,9 @@ struct fovea_kv_handle {
     } catch (const std::bad_alloc &) { \
         if (h_ptr) (h_ptr)->set_err_cstr("out of host memory"); \
         return FOVEA_KV_ERR_OOM; \
+    } catch (const std::invalid_argument &e) { \
+        if (h_ptr) (h_ptr)->set_err_cstr(e.what()); \
+        return FOVEA_KV_ERR_INVALID_ARG; \
     } catch (const std::exception &e) { \
         if (h_ptr) (h_ptr)->set_err_cstr(e.what()); \
         return FOVEA_KV_ERR_INTERNAL; \
@@ -3510,8 +3603,26 @@ bool model_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uin
     return true;
 }
 
+// A legacy config carries only the two selected layer indices. Bind the
+// process-local optics result to those indices and the full GGUF digest.
+// Each open handle takes an immutable snapshot of the certified delta.
+namespace {
+std::mutex swa_profiles_lock;
+std::map<std::tuple<std::string, int, int>, int> swa_profiles;
+}
+void remember_swa_profile(const std::string &digest, int g, int w, int delta) {
+    std::lock_guard lock(swa_profiles_lock);
+    swa_profiles[{digest, g, w}] = delta;
+}
+int swa_profile_delta(const std::string &digest, int g, int w) {
+    std::lock_guard lock(swa_profiles_lock);
+    auto it = swa_profiles.find({digest, g, w});
+    return it == swa_profiles.end() ? 0 : it->second;
+}
+
 llama_model *attach_sweep(fovea_kv_t *h, LayerSweep &sweep, std::string &digest) {
     h->tap.sweep = &sweep;
+    if (h->swa_window) h->arch.rope_bokeh_supported = !h->arch.is_nope;
     digest = h->digest;
     return h->model;
 }
@@ -3652,6 +3763,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     h->n_head_kv = static_cast<uint32_t>(llama_model_n_head_kv(h->model));
     h->vocab_size = static_cast<uint32_t>(llama_vocab_n_tokens(h->vocab));
     h->inspect_arch(cfg->model_path);
+    if (llama_vocab_type(h->vocab) == LLAMA_VOCAB_TYPE_NONE)
+        throw std::invalid_argument("model lacks a tokenizer");
     h->cached_logits.assign(h->vocab_size, 0.0f);
     h->cached_logits_valid = false;
 
@@ -3684,6 +3797,11 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
         delete h;
         return FOVEA_KV_ERR_IO;
     }
+    if (h->swa_window) {
+        h->swa_delta = swa_profile_delta(h->digest, h->resolved_gaze_layer, h->resolved_wsig_layer);
+        h->arch.rope_bokeh_supported = !h->arch.is_nope && h->swa_delta > 0 &&
+                                       uint32_t(h->swa_delta + 1) < h->swa_window;
+    }
     h->tap.init(h->n_layer, h->n_head, h->n_embd, h->resolved_gaze_layer, h->resolved_wsig_layer);
 
     if (cfg->eplh_path && cfg->eplh_path[0] != '\0') {
@@ -3702,6 +3820,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     cp.n_seq_max = static_cast<uint32_t>(h->staging_seq + (h->arch.is_hybrid ? 3 : 2));
     cp.n_outputs_max = std::max<uint32_t>(h->n_ubatch, 4u);
     cp.kv_unified = true;
+    cp.swa_full = h->swa_window != 0;
     cp.type_k = GGML_TYPE_F16;
     cp.type_v = GGML_TYPE_F16;
     cp.offload_kqv = (cfg->ngl > 0);
@@ -3768,8 +3887,19 @@ FOVEA_KV_API const char *fovea_kv_last_error(fovea_kv_t *h) {
 }
 
 FOVEA_KV_API fovea_kv_status_t fovea_kv_arch_info(fovea_kv_t *h, fovea_kv_arch_info_t *out) {
-    if (!h || !out) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!out) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out must be non-null");
     *out = h->arch;
+    if (h->swa_window && h->swa_delta > 0 &&
+        h->exceeds_window(uint64_t(h->cur_logical_pos) + h->swa_delta))
+        out->rope_bokeh_supported = false;
+    return FOVEA_KV_OK;
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_swa_info(fovea_kv_t *h, uint32_t *window) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!window) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "window must be non-null");
+    *window = h->swa_window;
     return FOVEA_KV_OK;
 }
 
@@ -3801,6 +3931,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
     const std::string txt(utf8_text);
     if (!is_valid_utf8(txt)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in sinks_text");
     const std::vector<llama_token> toks = tokenize_text(h->vocab, txt, false);
+    if (h->exceeds_window(toks.size()))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "logical span exceeds sliding window");
     if (h->band0_sink_cap > 0u && toks.size() > h->band0_sink_cap) {
         return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "sinks_text exceeds band0_sink_cap");
     }
@@ -3947,6 +4079,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
 
     const std::vector<llama_token> toks = tokenize_text(h->vocab, txt, false);
     if (toks.empty()) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "page_text tokenized to 0 tokens");
+    if (h->exceeds_window(toks.size() + h->sink_toks.size()))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "page and sinks exceed sliding window");
     if (toks.size() + 8u >= h->n_ctx) return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "page_text exceeds n_ctx");
 
     /* Non-mutating pre-check before touching staging_seq or any existing slot! */
@@ -3985,11 +4119,26 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
 
     std::vector<uint32_t> phys_cells;
     std::string err;
-    bool ok = h->arch.is_hybrid
-        ? h->encode_hybrid(toks, h->active_seq, h->staging_seq, h->sink_toks.size(), true, phys_cells, err)
-        : h->decode_chunked(toks.data(), toks.size(), 0, h->staging_seq,
-                                false, false, false, h->enable_taps, false, false, 0u,
-                                nullptr, nullptr, h->enable_taps ? &phys_cells : nullptr, err);
+    bool ok = true;
+    if (h->arch.is_hybrid) {
+        ok = h->encode_hybrid(toks, h->active_seq, h->staging_seq, h->sink_toks.size(), true, phys_cells, err);
+    } else {
+        // Interleaved attention pages are independently conditioned on the
+        // base-model sink prefix. Only the suffix enters the pinned pool.
+        const auto prefix = h->swa_window ? h->sink_toks.size() : 0;
+        if (prefix) {
+            ok = h->decode_chunked(h->sink_toks.data(), prefix, 0, h->staging_seq,
+                                   false, false, false, false, false, false, 0,
+                                   nullptr, nullptr, nullptr, err);
+        }
+        if (ok) ok = h->decode_chunked(toks.data(), toks.size(), prefix, h->staging_seq,
+                                      false, false, false, h->enable_taps, false, false, 0u,
+                                      nullptr, nullptr, h->enable_taps ? &phys_cells : nullptr, err);
+        if (ok && prefix && !llama_memory_seq_rm(mem, h->staging_seq, 0, prefix)) {
+            ok = false;
+            err = "cannot detach sliding attention page prefix";
+        }
+    }
     std::vector<float> wsig(h->n_embd, 0.0f);
     if (ok && h->enable_taps) {
         if (h->tap.wsig_mean_count != toks.size() || h->tap.wsig_mean_sum.size() != h->n_embd) {
@@ -4081,6 +4230,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_state(fovea_kv_t *h,
     const char *pid_err = nullptr;
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     FOVEA_C_TRY
+    if (h->swa_window && mode == FOVEA_KV_PAGE_BOKEH && !h->tap.sweep &&
+        (!h->arch.rope_bokeh_supported || rope_delta != h->swa_delta))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "SWA BOKEH requires a calibrated delta");
     if (h->arch.is_nope && (rope_delta || mode == FOVEA_KV_PAGE_BOKEH))
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "NoPE requires pagination instead of BOKEH");
     if (rope_delta < 0 || rope_delta > FOVEA_KV_MAX_BOKEH_DELTA) {
@@ -4185,6 +4337,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
         return h->fail(FOVEA_KV_ERR_CORRUPT, err);
     }
 
+    if (h->exceeds_window(uint64_t(n_tokens) + 1))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "page exceeds sliding window");
     const std::string pid(page_id);
     const fovea_kv_status_t pre = h->precheck_pool_admission(pid, n_tokens);
     if (pre != FOVEA_KV_OK) return pre;
@@ -4215,6 +4369,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
         return h->fail_cstr(FOVEA_KV_ERR_CORRUPT, "CKVP0001 loaded KV token span does not match header n_tokens");
     }
 
+    if (h->exceeds_window(uint64_t(loaded_max) + 2))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "restored page exceeds sliding window");
     std::vector<uint32_t> phys_cells;
     if (h->enable_taps) {
         const llama_pos probe_pos = loaded_max + 1;
@@ -4295,7 +4451,11 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
         return FOVEA_KV_ERR_IO;
     }
 
-    if (llama_model_is_hybrid(model) || llama_model_is_recurrent(model) || llama_model_n_swa(model)) {
+    char architecture[128]{};
+    llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
+    const int window = llama_model_n_swa(model);
+    if (llama_model_is_hybrid(model) || llama_model_is_recurrent(model) ||
+        (window && std::strcmp(architecture, "gemma2") && std::strcmp(architecture, "muse-glimmer"))) {
         llama_model_free(model);
         write_err_buf_cstr(err_buf, err_cap, "CKVP0001 requires full attention");
         return FOVEA_KV_ERR_INVALID_ARG;
@@ -4315,9 +4475,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
         return FOVEA_KV_ERR_INVALID_ARG;
     }
     const std::vector<llama_token> toks = tokenize_text(vocab, txt, false);
-    if (toks.empty()) {
+    if (toks.empty() || (window && toks.size() + 1 >= size_t(window))) {
         llama_model_free(model);
-        write_err_buf_cstr(err_buf, err_cap, "utf8_text tokenized to 0 tokens");
+        write_err_buf_cstr(err_buf, err_cap, "empty page or page exceeds the sliding window");
         return FOVEA_KV_ERR_INVALID_ARG;
     }
 
@@ -4342,6 +4502,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
     cp.n_batch = ubatch;
     cp.n_ubatch = ubatch;
     cp.n_seq_max = 2u;
+    cp.swa_full = window != 0;
     cp.n_outputs_max = ubatch;
     cp.kv_unified = true;
     cp.type_k = GGML_TYPE_F16;
@@ -4552,6 +4713,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_begin(fovea_kv_t *h,
             proj_pos += static_cast<uint64_t>(kv.second.n_tokens);
         }
     }
+    if (h->exceeds_window(proj_pos + ptoks.size()))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "logical span exceeds sliding window");
     if (proj_pos + static_cast<uint64_t>(ptoks.size()) + 4u >= static_cast<uint64_t>(h->n_ctx)) {
         return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "prompt exceeds n_ctx budget");
     }
@@ -4647,6 +4810,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_append(fovea_kv_t *h,
     if (h->band2_ring_cap > 0u && h->stream_toks.size() + toks.size() > h->band2_ring_cap) {
         return h->fail_cstr(FOVEA_KV_ERR_RING_FULL, "stream_append exceeds band2_ring_cap");
     }
+    if (h->exceeds_window(h->cur_logical_pos + toks.size()))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "logical span exceeds sliding window");
     if (h->cur_logical_pos + toks.size() + 4u >= h->n_ctx) {
         return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "stream_append exceeds n_ctx budget");
     }
@@ -4801,6 +4966,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
                                ? cfg->max_tokens
                                : std::min<uint32_t>(cfg->max_tokens, static_cast<uint32_t>(forced_toks.size()));
 
+    if (h->exceeds_window(uint64_t(h->cur_logical_pos) + limit))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "logical span exceeds sliding window");
     auto check_stop = [&](const std::string &s, std::string &matched) -> bool {
         for (const auto &st : stops) {
             if (s.size() >= st.size() && s.compare(s.size() - st.size(), st.size(), st) == 0) {

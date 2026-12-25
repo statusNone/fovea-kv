@@ -122,7 +122,8 @@ typedef enum fovea_kv_arch_kind {
     FOVEA_KV_HYBRID_RECURRENT_ROPE = 1,
     FOVEA_KV_HYBRID_RECURRENT_NOPE = 2,
     FOVEA_KV_UNSUPPORTED_SWA = 3,
-    FOVEA_KV_UNSUPPORTED_RECURRENT = 4
+    FOVEA_KV_UNSUPPORTED_RECURRENT = 4,
+    FOVEA_KV_SWA_GLOBAL = 5
 } fovea_kv_arch_kind_t;
 
 typedef struct fovea_kv_arch_info {
@@ -137,6 +138,10 @@ typedef struct fovea_kv_arch_info {
 } fovea_kv_arch_info_t;
 
 FOVEA_KV_API fovea_kv_status_t fovea_kv_arch_info(fovea_kv_t *h, fovea_kv_arch_info_t *out);
+
+/* Zero for models without sliding attention. Logical positions are capped at this
+ * window on interleaved SWA models, including hollow positional gaps. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_swa_info(fovea_kv_t *h, uint32_t *window);
 
 typedef struct fovea_kv_span {
     const char *label;            /* Non-empty generic span identifier */
