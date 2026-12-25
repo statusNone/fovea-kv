@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/fovea-kv/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/release-v2.1.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.1.0"></a>
+  <a href="https://github.com/statusNone/fovea-kv/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/release-v2.2.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.2.0"></a>
   <img src="https://img.shields.io/badge/ABI-C%2B%2B20%20%2F%20C11%20v1-818CF8?style=flat-square&labelColor=0F172A" alt="C++20 / C11 ABI v1">
   <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
   <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
@@ -11,9 +11,9 @@
   <a href="https://github.com/statusNone/anamnesis-v2"><img src="https://img.shields.io/badge/companion-anamnesis--v2-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis-v2"></a>
 </p>
 
-# fovea-kv v2.1.0
+# fovea-kv v2.2.0
 
-Mount text pages in a running `llama.cpp` context without putting page text in the query. The C++20 driver exposes a C11 ABI with Rust and Python bindings. Version 2.1 adds interleaved sliding-window and global attention. All 34 v2.0 functions and their struct layouts remain available at ABI version 1.
+Mount text pages in a running `llama.cpp` context without putting page text in the query. Version 2.2 adds sink-bound warm snapshots for hybrid models. The C++20 driver retains the 35 functions and C11 struct layouts of v2.1, with Rust and Python bindings.
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
@@ -29,14 +29,20 @@ See the [contributor guide](AGENTS.md) for ABI invariants and verification comma
 - **Band 1** encodes pages on separate sequences. A mount shares their KV cells with the live sequence. A gap consumes position range but adds no KV cells. Slot and token budgets bound the pool.
 - **Band 2** holds the live stream. Evicting old tokens leaves both the prefix and mounted pages intact.
 
-The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA supports model-bound `CKVP0001` snapshots. Hybrid save, load and isolated encode return `FOVEA_KV_ERR_INVALID_ARG` because this format lacks the tokens needed to relocate a page.
+The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA continues to read and write `CKVP0001`. On hybrid models the same pool calls read and write `CKVP0002`.
+
+Set the same Band-0 sink text on the destination handle, load the page with `fovea_kv_pool_load_ckvp`, and mount it SHARP. At its canonical position immediately after the sinks, the page reuses its global KV image with zero page forward passes. Retained token IDs support re-encoding at another position. Saving a relocated page canonicalizes it in a scratch sequence. After changing sinks, encode the page again before saving. Hybrid snapshots require base-model sinks. Isolated encode remains a full-attention operation.
+
+The embedded SHA-256 detects file corruption. Use snapshots from a trusted writer or verify an externally authenticated digest and keep the verified bytes immutable through load. Callers on Linux can pass an open regular file as `/proc/self/fd/<n>`. The loader duplicates the descriptor and preserves its offset. Ordinary snapshot paths reject final-component symlinks and special files.
+
+On an RTX 4050 Laptop GPU, 481-token Dory pages took 584.2 ms median to encode and 67.8 ms to load and mount from a warm filesystem cache. Qwen3.5 took 182.6 ms and 23.6 ms respectively. Both used Q6_K weights and FP16 KV. The receipt includes p95 latency, serialized sizes, CPU and GPU parity checks, and backend versions. [Warm snapshot verification](build/verification.md)
 
 ## Recurrent hybrids
 
 The driver uses stock public `llama.h` and requires no fork or patches. Each hybrid page is encoded with the pinned sinks on a separate sequence. The pool keeps its global K/V cells and token IDs. A mount restores the post-sink recurrent state with a reusable host `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` snapshot. The live query can attend to the pages without inheriting their DeltaNet, GDP or Mamba state.
 
 - **Qwen3.5** uses multi-position RoPE. Stock memory cannot shift these cells. Forward batch positions provide the gap directly. The driver reuses KV at unchanged positions and re-encodes moved pages on scratch space. Changing sinks also invalidates cached prefixes.
-- **Dory 2.0** requires a stock build that recognizes `dory2`. The public KV override selects `last_loop` while preserving the GGUF loop count. The final loop supplies the repeated layers' gaze and signature measurements. A scratch sequence advances the recurrent timestamp without shifting sink keys.
+- **Dory 2.0** requires a backend that recognizes `dory2`. The Dory measurements use the unmodified `shan18/llama.cpp` vendor backend at `c7a200958` with the same public-ABI driver binary as the upstream Qwen and Gemma tests. The public KV override selects `last_loop` while preserving the GGUF loop count. The final loop supplies the repeated layers’ gaze and signature measurements.
 - **Capacity** must cover the pinned pages and live stream, plus scratch cells for relocated pages and a shadow stream during remount. Recurrent storage scales with the configured sequence count. Set `band1_max_slots` to the number of pages needed. Hybrid ring eviction replays retained tokens.
 - **Inspection** uses `fovea_kv_arch_info` in C, `arch_info()` in Rust and Python, and `global_attn_layers()` on the Rust result. Automatic gaze chooses a nearby global layer. An explicit inactive gaze layer is rejected. The ABI version remains 1.
 

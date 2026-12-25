@@ -17,6 +17,12 @@ BOKEH requires `rope_delta` in `[1, 2048]`. A calibrated `bokeh_delta == 0` or `
 
 Never call `fork()` after CUDA initialization. Run model-backed CPU checks with `--ngl 0` where supported and an isolated CPU backend/device namespace. Check the reported NVIDIA descriptor count is zero.
 
+## Warm snapshots
+
+Keep hybrid `CKVP0002` envelopes stateless. Bind the full model digest, architecture, base-model sink tokens, signature layer and canonical position. Verify lengths, checksum, signature finiteness and token IDs before staging. Restore the full attention-only page image with `LLAMA_STATE_SEQ_FLAGS_NONE`. Compare the partial recurrent state with the empty state on the same destination sequence. Commit through the pool transaction only after validating the restored span. Keep isolated hybrid encode fail-closed.
+
+Use the release ABI with `tests/warm_test.py MODEL --profile PROFILE` for cold-versus-warm parity. Use `--ngl 99 --trials 20` for GPU timing. Run `hybrid_test` with the copy guard for no-forward restore, whole-sequence copies, recurrent isolation and rollback. Record the llama backend separately for each model.
+
 ## Build and verify
 
 From the repository root, supply stock shared llama.cpp and ggml libraries, OpenSSL, Jansson, CMake and Ninja. Set `SMALL_GGUF` and `LARGE_GGUF` to the test Qwen3 models.

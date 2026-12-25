@@ -1,4 +1,70 @@
-# fovea-kv v2.1.0 verification
+# fovea-kv v2.2.0 verification
+
+Cold and restored hybrid pages produced identical full-vocabulary logits, page signatures, gaze masses and continuation logits on CPU and the RTX 4050 Laptop GPU. Dory used four loops, last-loop KV, six global layers and gaze L26. Qwen3.5 used eight global layers and gaze L19. Both matched at SHARP delta zero and with two pages mounted. Qwen3.5 also matched with a BOKEH page followed by a SHARP page relocated across a +2048 gap. The maximum absolute logit error was **0.000000**. The post-mount recurrent state matched the post-sink snapshot byte for byte on both devices, for **0.000000** observed bleed.
+
+## Warm read latency and file size
+
+The timing covers a single page following an established sink. Cold time measures `pool_encode_page`. Warm time measures `pool_load_ckvp` plus the SHARP mount. Each row uses 20 observations after one discarded warm-up, a warm filesystem cache, 4096 context positions, 128-token microbatches, two pool slots, taps enabled and `ngl=99`. The handle and model were already open. The percentile is the nearest-rank p95. The model input is repeated text with the indicated measured token count. Snapshot writes and evictions occurred outside the timed intervals. [Timing and parity harness](../tests/warm_test.py)
+
+| GGUF | Tokens | File bytes | MiB | KiB/token | Cold median / p95 (ms) | Warm median / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dory 2.0 4B Q6_K | 257 | 6,334,200 | 6.0408 | 24.0690 | 360.195 / 367.083 | 61.842 / 104.614 |
+| Dory 2.0 4B Q6_K | 481 | 11,842,808 | 11.2942 | 24.0442 | 584.224 / 589.176 | 67.752 / 76.002 |
+| Qwen3.5-4B Q6_K | 257 | 8,439,860 | 8.0489 | 32.0702 | 115.044 / 116.144 | 19.288 / 44.572 |
+| Qwen3.5-4B Q6_K | 481 | 15,786,164 | 15.0549 | 32.0503 | 182.583 / 186.024 | 23.557 / 27.868 |
+| Qwen3-4B Q6_K, CKVP0001 | 257 | 37,910,548 | 36.1543 | 144.0546 | — | — |
+| Qwen3-4B Q6_K, CKVP0001 | 481 | 70,943,380 | 67.6569 | 144.0346 | — | — |
+
+Independent fresh-context checks at both measured page lengths reproduced the signature, gaze, generated logits and continuation logits exactly for both models on the RTX 4050. The full-sequence payloads at 257 and 481 tokens measured 6,320,648 and 11,828,360 bytes on Dory, and 8,428,356 and 15,773,764 bytes on Qwen3.5. The copy guard also intercepted model processing and verified zero forward calls while loading a canonical page and mounting it on a fresh stream. Relocation on Qwen3.5 re-encodes from the saved IDs. Changes to an already active layout can replay its HUD and stream through the existing remount transaction.
+
+## Snapshot contract
+
+The writer serializes the page after its recurrent tail has been removed. `LLAMA_STATE_SEQ_FLAGS_NONE` includes the global cache and the empty recurrent section. `PARTIAL_ONLY` selects the recurrent state on these hybrids and omits the global KV. Save and restore require exact byte counts from the public sequence API. The reader compares the staging sequence's partial state before and after restore. A whole-sequence alias verifies the first and last attention positions and the backend's serialized row stride. The alias uses its own sequence ID so trimming it preserves the staged page.
+
+The fixed CKVP0002 header is 204 bytes. Integers and floats in the envelope are little endian.
+
+| Offset | Field |
+| ---: | --- |
+| 0 | Eight-byte magic `CKVP0002` |
+| 8, 12 | Format version 2 and fixed-header size, both u32 |
+| 16, 48, 80 | SHA-256 of the GGUF, the ordered Band-0 token IDs, and the original page text, 32 bytes each |
+| 112 | Sixteen u32 values in this order — hybrid, NoPE, shift support, SWA presence, SWA window, global layer count, total layers, embedding width, K type, V type, Dory last-loop mode, loop start, loop size, loop count, native sequence format version, taps enabled |
+| 176, 180, 184 | Sink token count, canonical base position and page token count, all u32 |
+| 188, 192, 196 | Signature layer (i32), signature width (u32), opaque payload length (u64) |
+| 204 onwards | Page token IDs (i32), signature (FP32), opaque sequence bytes, then a 32-byte SHA-256 over every preceding byte |
+
+The sink digest covers its complete ordered sequence of little-endian i32 token IDs. For a split GGUF, the model identifier is SHA-256 over the ordered concatenation of the full-file SHA-256 digests of all shards. An independent reader checked the single-file and two-shard identifiers. Changing only the second shard caused rejection. A two-shard Qwen3.5 also passed the cold-versus-warm parity test.
+
+Use opaque backend images from a trusted writer. An unkeyed checksum detects accidental corruption. Authenticating a writer requires a trusted external digest or signature and immutable verified bytes during restore. The engine manages no keys. An ordinary load requires a regular file and opens it with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`. The exact Linux descriptor form duplicates a decimal FD with `F_DUPFD_CLOEXEC`, checks the file type and reads with `pread` from offset zero. The read cap is 512 MiB.
+
+## Backends and negative controls
+
+- Qwen and Gemma used upstream llama-cpp 1.1.1 with shared library SHA-256 `5326fcd31b0fbe74b52b69da2cdf25e788965b31d96b80dde92fefbcd890ad59`. The installed upstream backend rejected the Dory architecture. The Dory GPU proof used the same fovea shared library with the vendor backend at `c7a200958`, vendor library SHA-256 `7cfe345b657bdd9cef907579ad6bf6b40bb747c117d0d25e59f17d96c6adfaac`. No llama.cpp source changes were applied. Colab usage was 0.00 CU. [Dory backend revision](https://github.com/shan18/llama.cpp/commit/c7a2009584dce855eb7dece379010e89f1ceb521)
+- The CPU negative suites reported `open_nvidia_fds=0`. They exercised wrong model, architecture and sink, both cross-format directions, incorrect checksum, truncation, trailing data, a sparse oversized file, invalid token IDs, forged token counts, nonfinite signatures, symlinks and FIFOs. The symlink and FIFO checks completed within 500 ms. A checksummed short native payload reached the backend restore and failed in staging.
+- Release tests preserved continuation logits after rejection. The fault tests also compared complete serialized live, sink and pool sequences before and after rejection, including an injected allocation failure after remount. The full images matched. The hybrid copy interposer observed zero partial copies across Dory, Qwen3.5 and a Qwen4Exp fixture. On CPU the fresh-context parity harness observed 106 whole copies on Qwen3.5, 74 on Dory and 106 on Qwen4Exp. [Native rollback controls](../tests/hybrid_test.cpp) · [Copy and forward guard](../tests/hybrid_copy_guard.cpp)
+- A four-layer random Qwen4Exp fixture exercised the stock upstream indexed hybrid backend on CPU and the RTX 4050. It retained three recurrent layers, one QSA layer and PLE. We set the selection budget to eight, used the converter’s full-attention layer label and resized the PLE embeddings and projections to the fixture’s 16-channel hidden width. This exercised selection masking, multi-stream gaze, intermediate and final-layer signatures, two-page placement, +2048 relocation and zero recurrent bleed. Cold and warm continuations matched exactly. Final-layer mean pooling requires an output row for each page token. The release requests those rows when collecting this signature. The full Qwen4-35B-A3B weights were unavailable locally. [Pinned random-weight fixture](https://huggingface.co/qikp/tiny-random-Qwen4-Exp_Qwen3.8-Flash-Next/tree/d49cb5156b0dad4016f33b55e142a390da88e9fa)
+- ASan, UBSan and LSan passed the pure-model rollback suite (12/12) and the Dory, Qwen3.5 and Qwen4Exp hybrid negative suites. The initial CUDA-linked vendor backend leaked 183 bytes in four allocations while initializing CUDA with hidden devices. Rebuilding the same vendor commit with CUDA disabled produced a CPU-only backend and a clean Dory sanitizer run with leak detection enabled and no suppressions.
+
+## Release and consumer checks
+
+Three Release builds, including a separate source copy and external build directory, produced identical bytes for all eight artifacts. Compiled against public upstream headers with GCC 16.2.1, CMake 4.5.2 and Ninja. The library retained all 35 C exports. C11 probes matched v2.1.0 for the size, alignment and every field offset of all ten exported structs. ELF checks found zero exported C++ symbols, RPATH/RUNPATH entries, production fault hooks, runtime assertion/abort references, or embedded workstation paths.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `libfovea_kv.so` | `9abcad0f5c7c784d0521152f09dfc048d8f1bb8e38f64c451f12bddc5cd1c262` |
+| `libfovea_fault_core.a` | `5cc68ccc36d30603ba65b7612ebbcb2e0ecb88daeed506baaf49aecc91bac51c` |
+| `fovea-kv-daemon` | `011ec24d9db49317329cbd2de2688a79feda3e2f226a02d43c4fffdb94aad65b` |
+| `fovea-calibrate` | `1cc85fbb583da6de41aa8d7089f4148331eff9812786359b2aff95ae20200700` |
+| `fovea_kv_selftest` | `4a61058f85168ea6d5f2697ec091a1a83c71017efbe3dfb65177df0fd600058f` |
+| `fovea_kv_rollback_test` | `21920e5690bfc1a3616cc69b19bb485275f4e5a486099f4c2625232f36b4131a` |
+| `hybrid_test` | `f7c6a99dbcb5c7221cb65eade149294030eb011018085c2880a24fd1bba6d080` |
+| `fovea_profile_test` | `48a3207f7d618c78f0c33ce216d153edffeda2dbc3e45038c5268f871e7feb71` |
+
+The CPU regressions passed the native selftest (12/12), rollback (12/12), hybrid tests, Gemma-2 SWA round trip, CTest, Python unit tests (5/5), direct/daemon binding smokes, Rust (3/3) and the external Rust consumer.
+
+Unchanged anamnesis-v2 `929c1be` passed 91/91 offline tests. A separate execution of its restart-and-warm-recall integration test with Qwen3.5 restored a page through `TierPolicy::bounded_warm` and verified a Tier-1 hit. Unchanged fovea-os `825ab21` passed 29/29 offline tests. Rust runs used `RUSTFLAGS="-D warnings"`.
+
+# Archived v2.1.0 verification
 
 Gemma-2-2B-it Q6_K reached **24/24 first-value recall with SHARP** from **3/24 closed-book**. The full 26-layer KV payload is 106,496 bytes per token. The 13 global layers (odd indices 1 through 25) supply the gaze candidates. Local RTX 4050 greedy decoding used a strictly hash-checked profile. Colab usage was 0.00 CU.
 

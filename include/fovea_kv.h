@@ -281,8 +281,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_state(fovea_kv_t *h,
                                                        const char *page_id,
                                                        fovea_kv_page_mode_t mode,
                                                        int32_t rope_delta);
-/* CKVP0001 lacks relocation tokens. Save, load and isolated encode
- * return FOVEA_KV_ERR_INVALID_ARG for recurrent hybrids. */
+/* Hybrid pool snapshots use CKVP0002 and require the same base-model sink
+ * prefix. Authenticate files from other writers before loading. Isolated
+ * encode requires a full-attention model. */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_save_ckvp(fovea_kv_t *h,
                                                        const char *page_id,
                                                        const char *path);

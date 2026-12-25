@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 2.1.0 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.2.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)

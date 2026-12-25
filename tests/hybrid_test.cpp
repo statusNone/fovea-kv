@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "fovea_kv.h"
 #include <cstdio>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <openssl/evp.h>
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+#include "../src/calibration_internal.h"
+std::vector<std::vector<uint8_t>> test_live_sequence_images(fovea_kv_t *);
+#endif
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
@@ -10,14 +20,15 @@
 #include <vector>
 
 int main(int argc, char **argv) try {
-    if (argc != 2) return 2;
+    const bool gpu_state = argc == 3 && std::string(argv[2]) == "--gpu-state";
+    if (argc != 2 && !gpu_state) return 2;
     fovea_kv_config_t cfg{};
     fovea_kv_config_default(&cfg);
     cfg.model_path = argv[1];
     cfg.n_ctx = 2048;
     cfg.band1_max_slots = 2;
     cfg.n_ubatch = 16;
-    cfg.ngl = 0;
+    cfg.ngl = gpu_state ? 99 : 0;
     char error[512]{};
     fovea_kv_t *h = nullptr;
     if (fovea_kv_open(&cfg, &h, error, sizeof(error))) throw std::runtime_error(error);
@@ -32,7 +43,7 @@ int main(int argc, char **argv) try {
     fovea_kv_model_info_t info{};
     check(fovea_kv_model_info(h, &info));
     check(fovea_kv_arch_info(h, &a));
-    require(info.open_nvidia_fds == 0 && a.is_hybrid && a.n_global_attn_layers &&
+    require((gpu_state || info.open_nvidia_fds == 0) && a.is_hybrid && a.n_global_attn_layers &&
             a.n_global_attn_layers < a.n_layer && a.kv_bytes_per_token &&
             a.is_nope != a.rope_bokeh_supported, "architecture or CPU isolation");
     auto layer = info.resolved_gaze_layer;
@@ -44,12 +55,41 @@ int main(int argc, char **argv) try {
         require(n == values.size(), "missing logits");
         return values;
     };
-    require(fovea_kv_pool_save_ckvp(h, "one", "unused") == FOVEA_KV_ERR_INVALID_ARG &&
-            fovea_kv_pool_load_ckvp(h, "one", "unused", nullptr) == FOVEA_KV_ERR_INVALID_ARG,
-            "hybrid CKVP must fail before file access");
+    namespace fs = std::filesystem;
+    auto dir_template = (fs::temp_directory_path() / "hybrid-XXXXXX").string();
+    if (!mkdtemp(dir_template.data())) throw std::runtime_error("mkdtemp");
+    const fs::path dir(dir_template), snapshot = dir / "page", bad = dir / "bad";
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir, ec); }
+    } cleanup{dir};
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+    LayerSweep sweep;
+    sweep.check_state = true;
+    std::string digest;
+    attach_sweep(h, sweep, digest);
+#endif
     check(fovea_kv_set_sinks_text(h, "Read these entries.\n", nullptr));
     check(fovea_kv_pool_encode_page(h, "one", "The key is red.\n", nullptr));
+    check(fovea_kv_pool_save_ckvp(h, "one", snapshot.c_str()));
+    check(fovea_kv_pool_clear(h));
+    if (!gpu_state) {
+        check(fovea_kv_set_sinks_text(h, "Different prefix.", nullptr));
+        require(fovea_kv_pool_load_ckvp(h, "one", snapshot.c_str(), nullptr) == FOVEA_KV_ERR_INVALID_ARG,
+                "sink mismatch");
+        check(fovea_kv_set_sinks_text(h, "Read these entries.\n", nullptr));
+    }
+    setenv("FOVEA_TEST_NO_FORWARD", "1", 1);
+    check(fovea_kv_pool_load_ckvp(h, "one", snapshot.c_str(), nullptr));
     check(fovea_kv_pool_set_state(h, "one", FOVEA_KV_PAGE_SHARP, 0));
+    unsetenv("FOVEA_TEST_NO_FORWARD");
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+    require(sweep.state_verified, "warm mount changed post-sink recurrent state");
+    if (gpu_state) {
+        std::puts("GPU warm recurrent state matched the sink snapshot byte for byte");
+        return 0;
+    }
+#endif
     check(fovea_kv_stream_begin(h, "What is the key?", nullptr));
     check(fovea_kv_stream_append(h, " Answer", nullptr, nullptr));
     fovea_kv_gen_cfg_t gen{};
@@ -74,6 +114,84 @@ int main(int argc, char **argv) try {
         require(fovea_kv_pool_set_state(h, "two", FOVEA_KV_PAGE_BOKEH, 16) ==
                 FOVEA_KV_ERR_INVALID_ARG, "NoPE accepted a gap");
     }
+    std::ifstream input(snapshot, std::ios::binary);
+    const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), {}};
+    require(bytes.size() > 240, "short test snapshot");
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+    auto live_images = test_live_sequence_images(h);
+#endif
+    auto check_bad = [&](const fs::path &path) {
+        require(fovea_kv_pool_load_ckvp(h, "one", path.c_str(), nullptr) != FOVEA_KV_OK &&
+                logits() == original, "invalid file accepted or changed logits");
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+        require(test_live_sequence_images(h) == live_images, "rollback changed live sequence bytes");
+#endif
+    };
+    auto negative = [&](std::vector<uint8_t> data, bool checksum) {
+        if (checksum) {
+            unsigned len = 0;
+            const size_t end = data.size() - 32;
+            require(EVP_Digest(data.data(), end, data.data()+end, &len, EVP_sha256(), nullptr) &&
+                    len == 32, "digest");
+        }
+        std::ofstream(bad, std::ios::binary).write(reinterpret_cast<const char *>(data.data()), data.size());
+        check_bad(bad);
+    };
+    fs::resize_file(snapshot, 513ULL * 1024 * 1024);
+    check_bad(snapshot);
+    std::ofstream(snapshot, std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    for (size_t offset : {7, 16, 112, 184}) {
+        auto data = bytes;
+        data[offset] ^= 3;
+        negative(std::move(data), true);
+    }
+    auto data = bytes;
+    require(data[184] < 254 && !data[185] && !data[186] && !data[187], "unexpected test token count");
+    ++data[184];
+    data.insert(data.begin()+204, 4, 0); // valid lengths and token IDs, wrong native cell count
+    negative(data, true);
+    data = bytes;
+    std::fill_n(data.begin()+204, 4, 0xff); // invalid token
+    negative(data, true);
+    data = bytes;
+    const size_t signature = 204 + 4 * (bytes[184] | unsigned(bytes[185]) << 8);
+    for (uint8_t fraction : {0x80, 0xc0}) {
+        data[signature] = data[signature+1] = 0;
+        data[signature+2] = fraction;
+        data[signature+3] = 0x7f;
+        negative(data, true);
+    }
+    data = bytes;
+    data.back() ^= 1;
+    negative(data, false);
+    data.pop_back();
+    negative(data, false);
+    data = bytes;
+    data.push_back(0);
+    negative(data, false);
+    // An otherwise valid envelope with a truncated backend image reaches staging.
+    data = bytes;
+    data.erase(data.end()-33);
+    uint64_t payload = 0;
+    for (int i = 0; i < 8; ++i) payload |= uint64_t(data[196+i]) << (8*i);
+    --payload;
+    for (int i = 0; i < 8; ++i) data[196+i] = uint8_t(payload >> (8*i));
+    negative(data, true);
+    fs::create_symlink(snapshot, dir/"link");
+    require(mkfifo((dir/"fifo").c_str(), 0600) == 0, "mkfifo");
+    for (const auto *name : {"link", "fifo"}) {
+        const auto start = std::chrono::steady_clock::now();
+        check_bad(dir/name);
+        require(fovea_kv_pool_save_ckvp(h, "one", (dir/name).c_str()) == FOVEA_KV_ERR_IO,
+                "invalid save destination accepted");
+        require(std::chrono::steady_clock::now()-start < std::chrono::milliseconds(500), "blocked open");
+    }
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+    setenv("FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT", "1", 1);
+    auto load_rc = fovea_kv_pool_load_ckvp(h, "one", snapshot.c_str(), nullptr);
+    unsetenv("FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT");
+    require(load_rc == FOVEA_KV_ERR_OOM && logits() == original &&
+            test_live_sequence_images(h) == live_images, "late warm rollback");
     setenv("FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0", "1", 1);
     auto rc = fovea_kv_pool_set_state(h, "two", FOVEA_KV_PAGE_SHARP, 0);
     unsetenv("FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0");
@@ -86,6 +204,7 @@ int main(int argc, char **argv) try {
     rc = fovea_kv_pool_encode_page(h, "one", "Replacement", nullptr);
     unsetenv("FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT");
     require(rc == FOVEA_KV_ERR_OOM && logits() == original, "replacement rollback");
+#endif
     check(fovea_kv_stream_append(h, " yes", nullptr, nullptr));
     const auto actual = logits();
     double max_error = 0;

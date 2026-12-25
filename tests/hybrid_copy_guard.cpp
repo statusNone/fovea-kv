@@ -21,6 +21,16 @@ extern "C" void llama_memory_seq_cp(llama_memory_t mem, llama_seq_id src, llama_
     forward(mem, src, dst, begin, end);
 }
 
+extern "C" int32_t llama_process(llama_context *ctx, llama_process_type type, llama_batch_ext *batch) {
+    if (std::getenv("FOVEA_TEST_NO_FORWARD")) {
+        std::fputs("unexpected model forward during warm restore\n", stderr);
+        std::_Exit(74);
+    }
+    static const auto forward = reinterpret_cast<decltype(&llama_process)>(dlsym(RTLD_NEXT, "llama_process"));
+    if (!forward) std::_Exit(72);
+    return forward(ctx, type, batch);
+}
+
 __attribute__((destructor)) static void report() {
     std::fprintf(stderr, "whole hybrid sequence copies: %lu\n", copies.load());
     if (!copies.load()) std::_Exit(73);

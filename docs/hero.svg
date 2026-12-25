@@ -37,7 +37,7 @@
   <!-- Title & Tagline -->
   <text x="232" y="96" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.2" fill="#F8FAFC">fovea-kv</text>
   <rect x="442" y="64" width="84" height="28" rx="14" fill="#0F1D31" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.2"/>
-  <text x="484" y="83" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#7DD3FC">v2.1.0</text>
+  <text x="484" y="83" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#7DD3FC">v2.2.0</text>
 
   <text x="232" y="134" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" fill="#CBD5E1">Band-1 KV-Cache Splicing · Optical RoPE Bokeh · Live Gaze Telemetry</text>
   <text x="232" y="164" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="15" fill="#94A3B8">C++20 / C11 ABI v1 driver with Rust &amp; Python bindings on 100% stock llama.cpp</text>
