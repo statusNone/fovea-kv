@@ -4,6 +4,8 @@ Mount text pages in a running `llama.cpp` context without putting page text in t
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
+See the [contributor guide](AGENTS.md) for ABI invariants and verification commands.
+
 ## One context, three bands
 
 ```text
