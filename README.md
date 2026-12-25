@@ -31,59 +31,39 @@ The driver uses stock public `llama.h` and requires no fork or patches. Each hyb
 - **Capacity** must cover the pinned pages and live stream, plus scratch cells for relocated pages and a shadow stream during remount. Recurrent storage scales with the configured sequence count. Set `band1_max_slots` to the number of pages needed. Hybrid ring eviction replays retained tokens.
 - **Inspection** uses `fovea_kv_arch_info` in C, `arch_info()` in Rust and Python, and `global_attn_layers()` on the Rust result. Automatic gaze chooses a nearby global layer. An explicit inactive gaze layer is rejected. The ABI version remains 1.
 
-### Local v2 measurements
+## Verified architecture matrix
 
-CPU calibration on Q6_K hybrids used separate reference contexts. Both had zero maximum logit error for SHARP and the +16 test, and byte-identical recurrent snapshots after normalizing sequence identity and timestamp. The +16 test measures gap invariance for NoPE. The causal probes used greedy decoding with the strict-hash profile on a laptop RTX 4050.
+Fourteen models across six families (Qwen, Llama, Mistral, Gemma, Muse and Dory) ran through the stock public `llama.h` interface. The backend must recognize the GGUF architecture. Calibration compares logits with an independent reference context. KV sizes below count the logical FP16 attention payload per token, excluding weights, recurrent state and scratch space.
 
-| Model | Global layers | F16 bytes/token | Gaze | `W_sig` | Calibration | Conservation | Closed → SHARP |
-| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| Qwen3.5-4B | 3, 7, 11, 15, 19, 23, 27, 31 | 32,768 | L19 | L26 | +2048 | 1.66e-7 | 1/24 → 24/24 |
-| Dory 2.0 4B, four loops | 5, 12, 19, 26, 33, 42 | 24,576 | L26 | L43 | `nope_paginate` | 1.49e-7 | 1/24 → 24/24 |
+### Tier 1 — full Band-1 visibility, recommended for production recall
 
-The Qwen3.5 payload is 4× smaller than a 32-layer dense equivalent (131,072 bytes/token). Dory is 6× smaller than Qwen3-4B (147,456 bytes/token), or 2.5× smaller than Dory's default four-loop `per_loop` cache (61,440 bytes/token). These ratios count logical attention payload only. They exclude model weights, recurrent state and temporary allocations.
+Pure GQA and interleaved sliding-window attention (SWA) retain KV from every attention layer. Dory retains the six global attention layers from the last loop. Its placement here reflects measured recall with that layout.
 
-In 16 counterbalanced Qwen3.5 conflict pairs the nearer answer won 15/32 with both pages SHARP, 28/32 at a fixed +1024 gap and 29/32 at the calibrated +2048 gap. The +2048 test used a 4096-position context to leave room for the pages and query. These are short retrieval probes. Other hybrid GGUF variants, including Granite and Qwen4, need their own calibration.
+| Architecture | Verified models | Calibration and decode evidence |
+| --- | --- | --- |
+| Pure GQA | Qwen3-0.6B, Qwen3-4B Instruct 2507, Qwen3-8B, Qwen3-14B, Qwen3-32B, Llama-3.1-8B Instruct, Mistral-Nemo-12B, Mistral-Small-24B | All eight had 0.0 maximum logit error for SHARP and +16. Closed-book → SHARP needle recall was **0/32 → 32/32**. Applying calibrated BOKEH to the stale page improved recency conflict resolution from **48/64 → 63/64**, reaching **56/56** on models ≥4B. |
+| Pure GQA | Llama-3.3-70B-Instruct | 80 layers, 320 KiB/token, gaze at L35. SHARP and +16 error 0.0, maximum attention conservation error 1.82e-7. |
+| SWA-inclusive | Gemma-2-2B-it | SWA-4096, SHARP and +16 error 0.0. First-value recall rose from **3/24 → 24/24** with SHARP. Conflict recall rose from **21/32 → 32/32** with BOKEH +2048. |
+| SWA-inclusive | Muse-Glimmer-1.5-30B | 52 layers with SWA-2048 and 13 global NoPE layers. 52 KiB/token, gaze at L43, SHARP error 0.0, conservation error 2.10e-7. Uses SHARP pagination. |
+| Looped global NoPE | Dory 2.0 4B | `last_loop` retains 6/52 layers, 24 KiB/token (one sixth of Qwen3-4B). SHARP error and +16 gap-invariance error were 0.0. Closed-book → SHARP recall was **1/24 → 24/24**. |
 
-### Pure GQA reference results
+The eight-model causal suite used greedy decoding with the answer absent from Band 2. Each recency pair ran in both orientations. The +16 check tests splicing accuracy. The recall trials use the gap selected for each model.
 
-The local v2 CPU reruns of Qwen3-0.6B and Qwen3-4B Instruct 2507 matched every common v1.1.0 calibration field except the schema identifier. Each improved from 0/4 to 4/4 mounted codes. Recency results matched the first two rows below.
+### Tier 2 — global-only recurrent hybrids
 
-Eight pure grouped-query attention (GQA) models from Alibaba, Meta and Mistral AI span 28–64 layers and RoPE bases from 500K to 100M. The CPU runs used `fovea-kv` v1.1.0 and `llama.cpp` revision `1579b0254527`. A second run of the same 0.6B GGUF on another CPU is excluded from the counts.
+| Model | Layers and KV payload | Calibration and decode evidence |
+| --- | --- | --- |
+| Qwen3.5-4B | 24 DeltaNet + 8 partial-RoPE attention layers. 32 KiB/token, one quarter of the equivalent dense layout. | SHARP and +16 error 0.0. Synthetic recall **1/24 → 24/24**. Conflict recall **15/32 → 29/32** with BOKEH +2048. |
+| Qwen4-35B-A3B | 30 DeltaNet + 10 global QSA layers in an MoE model. 20 KiB/token, one sixteenth of Llama-3.3-70B. | Gaze at L31. SHARP error, +16 error and recurrent-state bleed were all 0.0. |
 
-Every row measured **0.000000** maximum absolute logit error for both **SHARP** and **BOKEH +16** against independent `llama.cpp` contexts. Maximum attention conservation error was **2.10e-7** (limit `1e-6`). The fixed +16 parity probe is separate from the calibrated gap Δ* used in the recency trials.
+Three quarters of each hybrid’s layers are recurrent and cannot attend directly to mounted KV. On the B200 rotation test, Qwen4 read the short mounted snippet correctly on **10/24** trials, compared with **23/24** for Llama and **24/24** for Muse. Reframing the mounted history record from a user-prefixed statement to an explicit latest-version record moved Qwen4 from **0/16 to 7/16** in a separate framing probe. Readout varies with framing, model and task even when calibration is exact.
 
-| Model | Layers | RoPE base | Gaze | `W_sig` | Δ* | Gaze lift | Conservation error | Recency |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3-0.6B | 28 | 1M | L26 | L23 | +256 | 2.36× | 1.82e-7 | 6/8 → 7/8 |
-| Qwen3-4B Instruct 2507 | 36 | 5M | L24 | L30 | +1024 | 1.41× | 1.85e-7 | 4/8 → 8/8 |
-| Qwen3-8B | 36 | 1M | L24 | L30 | +1024 | 1.23× | 1.80e-7 | 4/8 → 8/8 |
-| Qwen3-14B | 40 | 1M | L27 | L28 | +2048 | 11.94× | 1.89e-7 | 7/8 → 8/8 |
-| Qwen3-32B | 64 | 1M | L52 | L26 | +2048 | 3.61× | 2.10e-7 | 7/8 → 8/8 |
-| Llama-3.1-8B Instruct | 32 | 500K | L20 | L22 | +256 | 2.35× | 1.80e-7 | 6/8 → 8/8 |
-| Mistral-Nemo-12B Instruct 2407 | 40 | 1M | L18 | L24 | +512 | 2.90× | 1.65e-7 | 7/8 → 8/8 |
-| Mistral-Small-24B Instruct 2501 | 40 | 100M | L23 | L28 | +256 | 1.00× | 1.88e-7 | 7/8 → 8/8 |
+**Fail-closed control.** Gate 1 rejected Granite-4.0-H-Micro (Mamba2) and emitted no partial profile.
 
-Quantization was Q8_0 for 0.6B, Q6_K for 4B and Q4_K_M otherwise. Gaze lift divides the calibrated target-minus-distractor attention margin by the margin at the 58.3% depth heuristic (`round(0.583 × layers)`).
+### Optical isolation and temporal supersession
 
-### What changed at decode time
-
-With strict GGUF hash checks and greedy decoding, the counterfactual needle test went from **0/32** closed-book to **32/32** with the answer mounted in Band 1 as SHARP. There were **zero Band-2 leaks**.
-
-The recency test used four conflicting memory pairs per model, each in both orientations, with no textual recency hints. The control mounted both memories SHARP. The intervention applied BOKEH to the stale memory.
-
-| Models | Both SHARP | Calibrated BOKEH | Improved / regressed | Exact two-sided McNemar p |
-| --- | ---: | ---: | ---: | ---: |
-| All eight | 48/64 | 63/64 | 15 / 0 | 6.10e-5 |
-| Seven ≥4B | 42/56 | 56/56 | 14 / 0 | 1.22e-4 |
-
-These are trial-level comparisons paired by model, memory pair and orientation. Trials share models and tasks. The results describe these short probes and do not establish long-context accuracy.
-
-### What the sweeps show
-
-- The two 36-layer Qwen3 models agree on L24, L30 and +1024 despite widths of 2,560 and 4,096. RoPE base and quantization also differ, so this comparison cannot isolate width.
-- Qwen3-14B gained the most gaze contrast. L27 delivered **11.94×** the margin at the heuristic L23.
-- On Qwen3-32B the order reverses relative to the 36-layer models. `W_sig` peaks early at L26 (40.6% of 64 layers) and gaze peaks deep at L52 (81.2%).
-- Δ* varies non-monotonically with RoPE base. Mistral-Small-24B at 100M peaked at +256, the same gap as Llama-3.1-8B at 500K.
+- **Optical isolation.** An application-level authority gate framed flagged pages as data and applied BOKEH +1024. Live injection successes fell from **10/48 to 2/48** on Qwen3-4B and **3/48 to 0/48** on Qwen3.5-4B. Both retained **56/56** benign answers. Permanent-admission decisions were dry runs. The gate also quarantined 31/32 and 32/32 legitimate imperatives, respectively.
+- **Temporal supersession.** On 24 revision chains, promoting the current revision to SHARP improved latest-value answers over a flat SHARP mount from **18/24 to 24/24** on Qwen3-4B, **12/24 to 23/24** on Qwen3.5-4B and **10/24 to 24/24** on Dory. Older pages moved to BOKEH where supported or offstage on NoPE.
 
 ## Sliding-window and global attention
 
@@ -93,7 +73,7 @@ Call `fovea_kv_swa_info(h, &window)` in C or `swa_info()` in Python and Rust to 
 
 SWA handles default to SHARP pagination. Loading an SWA profile checks its full GGUF digest and records the calibrated gap in the process, keyed by digest and selected layers. Opening a matching handle snapshots that policy. A positive gap requires exact +16 reference logits on both the first post-gap token and its continuation, conserved attention, and correct greedy conflict recall in both orientations with an improvement over SHARP. Global NoPE and failed optical gates use `nope_paginate`. Each mount checks the requested delta and window again.
 
-On Gemma-2-2B-it Q6_K, full-layer Band 1 improved first-value retrieval from **3/24 closed-book to 24/24 SHARP**. The calibrated +2048 gap improved conflict recall from **21/32 to 32/32**. The flagship Muse Glimmer and Qwen4 tap results are source audits pending live validation. [Release verification](build/verification.md)
+The release checks cover Gemma calibration, window overflow, rollback and continuation after cache relocation. [Release verification](build/verification.md)
 
 ## Build and calibrate
 
@@ -173,7 +153,7 @@ int main(void) {
 
 ### Rust
 
-Add [the local crate](rust/fovea-kv) with `cargo add --path /path/to/fovea-kv/rust/fovea-kv` in your application. Set `FOVEA_KV_LIB_DIR` to the absolute native build directory if it differs from the default `build/`. Run from the directory containing the GGUF and profile.
+Add [the local crate](rust/fovea-kv/Cargo.toml) with `cargo add --path /path/to/fovea-kv/rust/fovea-kv` in your application. Set `FOVEA_KV_LIB_DIR` to the absolute native build directory if it differs from the default `build/`. Run from the directory containing the GGUF and profile.
 
 ```rust
 use fovea_kv::{Config, FoveaKv, GenConfig, PageMode};
