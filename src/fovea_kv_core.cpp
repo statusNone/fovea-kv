@@ -1512,7 +1512,8 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
             const bool want_fin = (st->capture_eplh && lid == st->final_layer);
             if (!want_mean && !want_wsig_last && !want_sem && !want_fin) return false;
             if (ask) return true;
-            if (t->type != GGML_TYPE_F32 || static_cast<uint32_t>(t->ne[0]) != st->n_embd || t->ne[1] <= 0) {
+            if (t->type != GGML_TYPE_F32 || static_cast<uint32_t>(t->ne[0]) != st->n_embd || t->ne[1] <= 0 ||
+                (st->multi_stream && (t->ne[2] <= 0 || t->nb[0] != sizeof(float)))) {
                 st->set_cb_error("unexpected l_out tensor");
                 return true;
             }
@@ -2118,13 +2119,21 @@ struct fovea_kv_handle {
         }
     }
 
-    bool encode_hybrid(const std::vector<llama_token> &tokens, llama_seq_id prefix, llama_seq_id seq,
+    // Alternate sink ownership so rollback can keep using the previous revision.
+    llama_seq_id sink_seq(uint64_t revision) const {
+        return staging_seq + 1 + 2 * static_cast<llama_seq_id>(revision % 2);
+    }
+
+    llama_seq_id relocation_seq(const PoolPage &p) const {
+        return staging_seq + 4 + (p.seq_id - POOL_SEQ_FIRST);
+    }
+
+    bool encode_hybrid(const std::vector<llama_token> &tokens, llama_seq_id seq,
                        llama_pos pos, bool mean, std::vector<uint32_t> &cells, std::string &err) {
         auto mem = llama_get_memory(ctx);
         const auto sl = static_cast<llama_pos>(sink_toks.size());
         if (sl) {
-            llama_memory_seq_cp(mem, prefix, seq, 0, sl);
-            restore_recurrent(seq, *sink_state);
+            llama_memory_seq_cp(mem, sink_seq(sink_revision), seq, -1, -1);
         }
         // A relocation is also a base-model encode, even mid-stream.
         struct AdapterGuard {
@@ -2511,8 +2520,7 @@ struct fovea_kv_handle {
             return true;
         }
         if (arch.is_hybrid && band0_resident) {
-            llama_memory_seq_cp(mem, active_seq, target_seq, 0, static_cast<llama_pos>(sink_toks.size()));
-            restore_recurrent(target_seq, *sink_state);
+            llama_memory_seq_cp(mem, sink_seq(sink_revision), target_seq, -1, -1);
             return true;
         }
         if (target_seq == active_seq && band0_resident &&
@@ -2733,17 +2741,17 @@ struct fovea_kv_handle {
 
     void commit_seq0_snapshot_noexcept(Seq0TxSnapshot &snap) noexcept {
         if (snap.use_shadow_seq && snap.shadow_built && ctx) {
-            // Relocated cells are also held by the scratch sequence with
-            // no recurrent state. Transfer only their page ranges at commit.
+            // Each relocated page owns a whole scratch sequence until commit.
             for (auto &move : snap.moved) {
                 auto &p = *move.page;
                 auto mem = llama_get_memory(ctx);
                 llama_memory_seq_rm(mem, p.seq_id, -1, -1);
-                llama_memory_seq_cp(mem, staging_seq + 1, p.seq_id, p.mounted_pos_min, p.mounted_pos_max + 1);
+                llama_memory_seq_cp(mem, relocation_seq(p), p.seq_id, -1, -1);
+                llama_memory_seq_rm(mem, relocation_seq(p), -1, -1);
                 p.cached_start = p.mounted_pos_min;
                 p.sink_revision = sink_revision;
             }
-            if (!snap.moved.empty()) llama_memory_seq_rm(llama_get_memory(ctx), staging_seq + 1, -1, -1);
+            if (snap.old_revision != sink_revision) llama_memory_seq_rm(llama_get_memory(ctx), sink_seq(snap.old_revision), -1, -1);
             const llama_seq_id old_active = active_seq;
             active_seq = snap.shadow_seq;
             llama_memory_seq_rm(llama_get_memory(ctx), old_active, -1, -1);
@@ -2782,8 +2790,11 @@ struct fovea_kv_handle {
 
         /* Restore ALL metadata unconditionally (0 allocs via pointer swaps) so early planning
          * rejections can NEVER leave HUD/sink/stream bookkeeping cleared! */
-        if (!snap.moved.empty()) llama_memory_seq_rm(llama_get_memory(ctx), staging_seq + 1, -1, -1);
-        for (auto &move : snap.moved) move.page->phys_cells.swap(move.old_cells);
+        if (snap.old_revision != sink_revision) llama_memory_seq_rm(llama_get_memory(ctx), sink_seq(sink_revision), -1, -1);
+        for (auto &move : snap.moved) {
+            llama_memory_seq_rm(llama_get_memory(ctx), relocation_seq(*move.page), -1, -1);
+            move.page->phys_cells.swap(move.old_cells);
+        }
         sink_state.swap(snap.old_sink_state);
         sink_revision = snap.old_revision;
         mounted_order.swap(snap.saved_mounted_order);
@@ -2989,6 +3000,7 @@ struct fovea_kv_handle {
         if (new_sinks) {
             sink_state = std::make_shared<State>(recurrent(dst_seq));
             ++sink_revision;
+            llama_memory_seq_cp(mem, dst_seq, sink_seq(sink_revision), -1, -1);
         }
         for (auto &kv : pool) {
             kv.second.mounted_pos_min = -1;
@@ -3016,12 +3028,13 @@ struct fovea_kv_handle {
                 if (p->cached_start == static_cast<llama_pos>(cur_pos) && p->sink_revision == sink_revision) {
                     llama_memory_seq_cp(mem, p->seq_id, dst_seq, -1, -1);
                 } else {
-                    Scratch scratch{mem, staging_seq + 1};
-                    std::vector<uint32_t> cells;
-                    if (!encode_hybrid(p->tokens, dst_seq, scratch.id, cur_pos, false, cells, err)) return false;
-                    llama_memory_seq_cp(mem, scratch.id, dst_seq, -1, -1);
+                    // Register before encoding so an exception also releases a partial page.
                     snap_opt->moved.push_back({p, {}});
                     snap_opt->moved.back().old_cells.swap(p->phys_cells);
+                    const auto scratch = relocation_seq(*p);
+                    std::vector<uint32_t> cells;
+                    if (!encode_hybrid(p->tokens, scratch, cur_pos, false, cells, err)) return false;
+                    llama_memory_seq_cp(mem, scratch, dst_seq, -1, -1);
                     p->phys_cells.swap(cells);
                 }
             } else {
@@ -3040,10 +3053,6 @@ struct fovea_kv_handle {
         for (PoolPage *p : bokeh_pages) if (!mount_one(p)) return false;
         for (PoolPage *p : sharp_pages) if (!mount_one(p)) return false;
         if (arch.is_hybrid && sim_b1) {
-            // At this point the last page copy has left dst without a
-            // recurrent tail. Hold the cells until the whole transaction succeeds.
-            if (!snap_opt->moved.empty())
-                llama_memory_seq_cp(mem, dst_seq, staging_seq + 1, n_b0, cur_pos);
             finish_splice(dst_seq, cur_pos);
         }
 
@@ -3817,7 +3826,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     cp.n_ctx = h->n_ctx;
     cp.n_batch = h->n_ubatch;
     cp.n_ubatch = h->n_ubatch;
-    cp.n_seq_max = static_cast<uint32_t>(h->staging_seq + (h->arch.is_hybrid ? 3 : 2));
+    cp.n_seq_max = static_cast<uint32_t>(h->staging_seq + (h->arch.is_hybrid ? 4 + cfg->band1_max_slots : 2));
     cp.n_outputs_max = std::max<uint32_t>(h->n_ubatch, 4u);
     cp.kv_unified = true;
     cp.swa_full = h->swa_window != 0;
@@ -4121,7 +4130,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
     std::string err;
     bool ok = true;
     if (h->arch.is_hybrid) {
-        ok = h->encode_hybrid(toks, h->active_seq, h->staging_seq, h->sink_toks.size(), true, phys_cells, err);
+        ok = h->encode_hybrid(toks, h->staging_seq, h->sink_toks.size(), true, phys_cells, err);
     } else {
         // Interleaved attention pages are independently conditioned on the
         // base-model sink prefix. Only the suffix enters the pinned pool.

@@ -49,19 +49,33 @@ The upstream source revision was `237d04487aef89b40e1b564bda5843308ac71b48`. The
 
 On Qwen4, the non-flash mask covers physical cache columns, including zeros in the probability row for unselected cells. The 2048-token indexer budget limits which cells receive attention. The grouped flash path can gather selected rows and omits the ordinary softmax tap. The driver disables flash attention. The QSA top-k scores and value-weighted outputs are unsuitable substitutes for gaze. Interleaved SWA also has two physical index tensors with the same name. The destination key-cache layer identifies which one supplied a row. [Qwen4 graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/qwen4exp.cpp) · [Qwen4 configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) · [Muse graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/muse-glimmer.cpp) · [Muse configuration](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/config.json) · [Gemma graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/gemma2.cpp)
 
+## Hybrid sequence copies
+
+Upstream Qwen4 uses indexed hybrid memory. Its public sequence-copy implementation requires a whole-sequence range. The CPU regression guard stopped the previous release on its first partial Qwen3.5 copy, range `[0, 5)`, with exit status 71. The revised driver pins sink-only sequences across revision changes and keeps each relocated page in its own scratch sequence through commit or rollback. The multi-stream signature reader also validates the token dimension and contiguous float stride before fetching a row. [Upstream indexed memory](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/llama-memory-hybrid-idx.cpp#L206)
+
+A test-only interposer observed the public copy calls in each CPU calibration and integration process. It exits on any arguments other than `(-1, -1)` or if it intercepts zero calls. With a hybrid model supplied in `FOVEA_KV_TEST_HYBRID` at configuration time, the optional fault-test build runs both programs under this guard through CTest. [Test runner](../tests/hybrid_copy_test.sh) · [Copy guard](../tests/hybrid_copy_guard.cpp)
+
+| CPU model | Calibration copies | Integration copies | Partial copies |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-4B | 270 | 50 | 0 |
+| Dory 2.0 4B | 208 | 52 | 0 |
+| Total | 478 | 102 | 0 |
+
+Both integration tests reproduced the continuation logits exactly after rollback. All five CPU calibration profiles reproduced their pre-fix JSON byte-for-byte. These checks exercise the Qwen4 copy contract on two smaller hybrid models. The Gemma recall trials above were measured before this CPU-only correction.
+
 ## Release checks
 
 Two separate CMake Release binary trees used Ninja, GCC 16.2.1, CMake 4.5.2 and the optional fault tests. All eight binary artifacts matched byte for byte. The default build produced the same release library. ELF checks found zero RPATH/RUNPATH entries and zero exported C++ symbols. All 34 baseline C functions remain. The sole added export is `fovea_kv_swa_info`, bringing the total to **35**. Compiled C11 probes matched every field offset, size and alignment for the nine original structs and the v2.0 architecture-info struct. The ABI version remains 1. Source and binary checks found no runtime assertions or abort calls in the driver, no setrlimit references and no embedded workstation paths.
 
 | Artifact | SHA-256 |
 | --- | --- |
-| `libfovea_kv.so` | `0d6c5718f3603bdcec9f4de1bfedfcf141326e827bbccdc417062ab1df92f585` |
-| `libfovea_fault_core.a` | `1e8de5d9c870562257876c3bf1f5265fd9392200c5e1dff8c34f50c02a891acc` |
+| `libfovea_kv.so` | `c567e235b14dca098b1dddafa7f69c79fe93ae50a540a1ee444a9a94b88ee7b4` |
+| `libfovea_fault_core.a` | `f598dcff5d19e485933d90c86e61fdabcdc32df894cd190ee9c521271289a61d` |
 | `fovea-kv-daemon` | `011ec24d9db49317329cbd2de2688a79feda3e2f226a02d43c4fffdb94aad65b` |
 | `fovea-calibrate` | `1cc85fbb583da6de41aa8d7089f4148331eff9812786359b2aff95ae20200700` |
 | `fovea_kv_selftest` | `4a61058f85168ea6d5f2697ec091a1a83c71017efbe3dfb65177df0fd600058f` |
-| `fovea_kv_rollback_test` | `6955bdbbe26b38eac259063af7e70d085fe0e8d82057ab616a487ccef6c0b230` |
-| `hybrid_test` | `10a84317c9a5b69b206bdf4a7956b9017476d21266eaf3b60f6e0e7af9ca93d3` |
+| `fovea_kv_rollback_test` | `1d50900230a3caaaa96fc15061a72155ec575738d43fcb28f5abcbdd4382d19f` |
+| `hybrid_test` | `4c44870a0f17ed48cec92527c2898cfde980ae6cbdf4939282b4781954de92f8` |
 | `fovea_profile_test` | `48a3207f7d618c78f0c33ce216d153edffeda2dbc3e45038c5268f871e7feb71` |
 
 | Suite | Result |
@@ -69,7 +83,7 @@ Two separate CMake Release binary trees used Ninja, GCC 16.2.1, CMake 4.5.2 and 
 | C++ self-test and injected rollback | 12/12 and 12/12 |
 | ASan + UBSan rollback, leak detection enabled | 12/12 |
 | Architecture integration | Qwen3.5, Dory and Gemma passed |
-| Profile CTest | 1/1 |
+| CTest with hybrid model configured | 2/2 (guarded hybrid and profile) |
 | Python | Direct and daemon smoke passed, 5/5 unittest cases passed |
 | Rust | 3/3 offline with warnings denied, external Gemma consumer passed |
 | Unchanged anamnesis-v2 v1.5.0 | 86/86, including Dory against its public-ABI backend and the precomputed score replay |
