@@ -1,3 +1,16 @@
+<p align="center">
+  <img src="docs/hero.svg" alt="fovea-kv — Optical Band-1 KV-Cache Splicing for Stock llama.cpp" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/statusNone/fovea-kv/releases/tag/v2.1.0"><img src="https://img.shields.io/badge/release-v2.1.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.1.0"></a>
+  <img src="https://img.shields.io/badge/ABI-C%2B%2B20%20%2F%20C11%20v1-818CF8?style=flat-square&labelColor=0F172A" alt="C++20 / C11 ABI v1">
+  <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
+  <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
+  <a href="https://github.com/statusNone/anamnesis-v2"><img src="https://img.shields.io/badge/companion-anamnesis--v2-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis-v2"></a>
+</p>
+
 # fovea-kv v2.1.0
 
 Mount text pages in a running `llama.cpp` context without putting page text in the query. The C++20 driver exposes a C11 ABI with Rust and Python bindings. Version 2.1 adds interleaved sliding-window and global attention. All 34 v2.0 functions and their struct layouts remain available at ABI version 1.
@@ -8,15 +21,9 @@ See the [contributor guide](AGENTS.md) for ABI invariants and verification comma
 
 ## One context, three bands
 
-```text
-+---------------+---------------------------+---------------------+
-| Band-0 Sinks  | Band-1 SHARP/BOKEH Pool   | Band-2 Working Ring |
-| pinned prefix | mounted pages + RoPE gaps | prompt and decode   |
-+---------------+---------------------------+---------------------+
-                     ^                  ^
-               isolated page      isolated page
-                  SHARP              BOKEH
-```
+<p align="center">
+  <img src="docs/bands.svg" alt="One running llama.cpp context split into Band-0 Sinks, Band-1 SHARP/BOKEH Pool, and Band-2 Working Ring" width="100%">
+</p>
 
 - **Band 0** pins a prefix across page changes and ring eviction.
 - **Band 1** encodes pages on separate sequences. A mount shares their KV cells with the live sequence. A gap consumes position range but adds no KV cells. Slot and token budgets bound the pool.

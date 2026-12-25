@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 318" width="1040" height="318" role="img" aria-label="One context, three bands KV architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#080C13"/>
+      <stop offset="100%" stop-color="#0E1422"/>
+    </linearGradient>
+    <linearGradient id="b0" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="b1-sharp" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0C2A42"/>
+      <stop offset="100%" stop-color="#091D30"/>
+    </linearGradient>
+    <linearGradient id="b1-bokeh" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22193E"/>
+      <stop offset="100%" stop-color="#151029"/>
+    </linearGradient>
+    <linearGradient id="b2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0D2B24"/>
+      <stop offset="100%" stop-color="#091E19"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1036" height="314" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#F1F5F9">One Running llama.cpp Context, Three Isolated Bands</text>
+  <text x="1008" y="38" text-anchor="end" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" fill="#64748B">ZERO PAGE TEXT IN BAND-2 PROMPT</text>
+
+  <!-- Band 0 -->
+  <rect x="32" y="62" width="176" height="122" rx="12" fill="url(#b0)" stroke="#475569" stroke-width="1.5"/>
+  <text x="48" y="88" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#94A3B8">BAND 0 · SINKS</text>
+  <text x="48" y="114" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Pinned Prefix</text>
+  <text x="48" y="138" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Survives page swaps</text>
+  <text x="48" y="156" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">&amp; ring eviction</text>
+  <text x="48" y="175" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#64748B">pos [0 .. n_sink)</text>
+
+  <!-- Band 1 Container -->
+  <rect x="224" y="54" width="526" height="138" rx="14" fill="#0B111E" stroke="#334155" stroke-width="1.2" stroke-dasharray="5 4"/>
+  <text x="240" y="76" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#38BDF8">BAND 1 · MOUNTED KV POOL (SEPARATE SEQUENCES, ZERO FILLER CELLS)</text>
+
+  <!-- Band 1 Bokeh Page -->
+  <rect x="240" y="90" width="186" height="88" rx="10" fill="url(#b1-bokeh)" stroke="#A78BFA" stroke-width="1.5"/>
+  <text x="254" y="113" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#C4B5FD">BOKEH  +&#916;* RoPE</text>
+  <text x="254" y="134" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#E2E8F0">Superseded / peripheral</text>
+  <text x="254" y="152" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Soft optical recency</text>
+  <text x="254" y="169" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#A78BFA">e.g. +256 .. +2048</text>
+
+  <!-- Hollow RoPE Gap -->
+  <g transform="translate(436, 98)">
+    <rect x="0" y="12" width="96" height="48" rx="8" fill="#0E1525" stroke="#475569" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <text x="48" y="34" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#CBD5E1">RoPE GAP</text>
+    <text x="48" y="50" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="10" fill="#64748B">0 KV cells</text>
+  </g>
+
+  <!-- Band 1 Sharp Page -->
+  <rect x="542" y="90" width="192" height="88" rx="10" fill="url(#b1-sharp)" stroke="#38BDF8" stroke-width="1.8"/>
+  <text x="556" y="113" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#7DD3FC">SHARP  &#916; = 0</text>
+  <text x="556" y="134" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#F8FAFC">Active focal evidence</text>
+  <text x="556" y="152" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#BAE6FD">Adjacent to live query</text>
+  <text x="556" y="169" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#38BDF8">0.000000 logit parity</text>
+
+  <!-- Band 2 -->
+  <rect x="766" y="62" width="242" height="122" rx="12" fill="url(#b2)" stroke="#34D399" stroke-width="1.5"/>
+  <text x="782" y="88" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#34D399">BAND 2 · WORKING RING</text>
+  <text x="782" y="114" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#F8FAFC">Prompt &amp; Live Decode</text>
+  <text x="782" y="138" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#CBD5E1">Attends directly to Band 1</text>
+  <text x="782" y="156" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#94A3B8">Ring eviction leaves B0/B1 intact</text>
+  <text x="782" y="175" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" fill="#6EE7B7">stream_begin / stream_generate</text>
+
+  <!-- Bottom Live Telemetry Taps -->
+  <line x1="333" y1="178" x2="333" y2="216" stroke="#A78BFA" stroke-opacity="0.6" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="638" y1="178" x2="638" y2="216" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <line x1="887" y1="184" x2="887" y2="216" stroke="#34D399" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="3 3"/>
+
+  <rect x="32" y="216" width="474" height="76" rx="12" fill="#0D1424" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="50" y="242" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#7DD3FC">LIVE GAZE TAP  (calibrated global layer)</text>
+  <text x="50" y="264" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#CBD5E1">Sums attention mass per Band-1 page during decode.</text>
+  <text x="50" y="281" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Drives automatic pagination, LRU eviction &amp; focus verification.</text>
+
+  <rect x="526" y="216" width="482" height="76" rx="12" fill="#0D1424" stroke="#1E293B" stroke-width="1.2"/>
+  <text x="544" y="242" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#FBBF24">W_sig RESIDUAL TAP  +  HYBRID ISOLATION</text>
+  <text x="544" y="264" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="13" fill="#CBD5E1">Extracts L2-normalized semantic signatures at calibrated depth.</text>
+  <text x="544" y="281" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#94A3B8">Restores post-sink recurrent state so DeltaNet/GDP/Mamba never bleed.</text>
+</svg>

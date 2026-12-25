@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 240" width="1040" height="240" role="img" aria-label="fovea-kv banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070A10"/>
+      <stop offset="60%" stop-color="#0C121E"/>
+      <stop offset="100%" stop-color="#111829"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="120" cy="120" r="145" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#A78BFA" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0C121E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="16" cy="16" r="0.9" fill="#334155" fill-opacity="0.45"/>
+    </pattern>
+  </defs>
+
+  <rect x="2" y="2" width="1036" height="236" rx="18" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1036" height="236" rx="18" fill="url(#dots)"/>
+  <rect x="2" y="2" width="1036" height="236" rx="18" fill="url(#glow)"/>
+
+  <!-- Optical Emblem (Left) -->
+  <g transform="translate(120, 120)">
+    <circle r="76" fill="none" stroke="#A78BFA" stroke-opacity="0.3" stroke-width="1.5" stroke-dasharray="8 6"/>
+    <circle r="54" fill="none" stroke="#818CF8" stroke-opacity="0.55" stroke-width="1.75"/>
+    <circle r="34" fill="url(#core)" stroke="#38BDF8" stroke-width="2"/>
+    <circle r="10" fill="#E0F2FE"/>
+    <circle cx="-54" cy="-42" r="5" fill="#A78BFA" fill-opacity="0.5" stroke="#A78BFA" stroke-width="1"/>
+    <circle cx="58" cy="36" r="6" fill="#818CF8" fill-opacity="0.45" stroke="#818CF8" stroke-width="1"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <text x="232" y="96" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-1.2" fill="#F8FAFC">fovea-kv</text>
+  <rect x="442" y="64" width="84" height="28" rx="14" fill="#0F1D31" stroke="#38BDF8" stroke-opacity="0.6" stroke-width="1.2"/>
+  <text x="484" y="83" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#7DD3FC">v2.1.0</text>
+
+  <text x="232" y="134" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" fill="#CBD5E1">Band-1 KV-Cache Splicing · Optical RoPE Bokeh · Live Gaze Telemetry</text>
+  <text x="232" y="164" font-family="system-ui, -apple-system, 'Segoe UI', 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="15" fill="#94A3B8">C++20 / C11 ABI v1 driver with Rust &amp; Python bindings on 100% stock llama.cpp</text>
+
+  <!-- Right Feature Chips -->
+  <g transform="translate(232, 184)">
+    <rect x="0" y="0" width="160" height="28" rx="8" fill="#0F172A" stroke="#1E293B"/>
+    <text x="80" y="19" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#7DD3FC">14 VERIFIED MODELS</text>
+
+    <rect x="172" y="0" width="172" height="28" rx="8" fill="#0F172A" stroke="#1E293B"/>
+    <text x="258" y="19" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#34D399">0.000000 PARITY</text>
+
+    <rect x="356" y="0" width="214" height="28" rx="8" fill="#0F172A" stroke="#1E293B"/>
+    <text x="463" y="19" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#C4B5FD">PURE · SWA · HYBRID</text>
+
+    <rect x="582" y="0" width="176" height="28" rx="8" fill="#0F172A" stroke="#1E293B"/>
+    <text x="670" y="19" text-anchor="middle" font-family="ui-monospace, 'JetBrainsMono Nerd Font', 'FiraCode Nerd Font', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#FBBF24">5-GATE CALIBRATE</text>
+  </g>
+</svg>
