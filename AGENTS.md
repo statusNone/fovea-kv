@@ -11,7 +11,7 @@ This library mounts verified text pages alongside a live llama.cpp stream. Band 
 
 ## Model behavior
 
-Tier 1 covers pure GQA, SWA-inclusive attention and the validated looped global NoPE layout. Tier 2 global-only recurrent hybrids can be sensitive to framing on short snippets. Retain complete recurrent sequences on `hybrid_idx` using whole-sequence `seq_cp` with the range `(-1, -1)`. Partial sequence copies can invalidate recurrent state.
+Tier 1 covers pure GQA, SWA-inclusive attention and the validated looped global NoPE layout. Tier 2 global-only recurrent hybrids can be sensitive to framing on short snippets. On hybrid recurrent memory backends, copy complete sequences with `llama_memory_seq_cp(mem, src, dst, -1, -1)`, as the hybrid branch of `ensure_band0_in_seq` does for resident sinks. Partial sequence copies can invalidate recurrent state.
 
 BOKEH requires `rope_delta` in `[1, 2048]`. A calibrated `bokeh_delta == 0` or `nope_paginate` places superseded pages offstage. Keep current evidence SHARP at delta zero. Simultaneously mounting near-duplicate distractors at equal SHARP positions crowds attention. On SWA, validate the entire logical span, including gaps and the next decode position, against `n_swa`. Reserve the allocator's next position. Reject oversized layouts before mutation.
 
@@ -28,7 +28,7 @@ export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FOVEA_KV_LIB_DIR="$PWD/build" FOVEA_KV_TEST_MODEL="$SMALL_GGUF"
 export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/python"
 ctest --test-dir build --output-on-failure
-build/fovea_kv_selftest --model-4b "$LARGE_GGUF" --model-06b "$SMALL_GGUF" --scratch-dir "$TMPDIR" --out selftest.json
+build/fovea_kv_selftest --model-4b "$LARGE_GGUF" --model-06b "$SMALL_GGUF" --scratch-dir "${TMPDIR:-/tmp}" --out selftest.json
 build/fovea-calibrate "$SMALL_GGUF" --ngl 0 --out profile.json
 RUSTFLAGS="-D warnings" cargo test --offline --manifest-path rust/fovea-kv/Cargo.toml
 python -m unittest discover -s python
