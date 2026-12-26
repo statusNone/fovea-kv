@@ -13,6 +13,8 @@
 
 # fovea-kv v2.2.0
 
+[Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis-v2#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
+
 Mount text pages in a running `llama.cpp` context without putting page text in the query. Version 2.2 adds sink-bound warm snapshots for hybrid models. The C++20 driver retains the 35 functions and C11 struct layouts of v2.1, with Rust and Python bindings.
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
@@ -35,7 +37,7 @@ Set the same Band-0 sink text on the destination handle, load the page with `fov
 
 The embedded SHA-256 detects file corruption. Use snapshots from a trusted writer or verify an externally authenticated digest and keep the verified bytes immutable through load. Callers on Linux can pass an open regular file as `/proc/self/fd/<n>`. The loader duplicates the descriptor and preserves its offset. Ordinary snapshot paths reject final-component symlinks and special files.
 
-On an RTX 4050 Laptop GPU, 481-token Dory pages took 584.2 ms median to encode and 67.8 ms to load and mount from a warm filesystem cache. Qwen3.5 took 182.6 ms and 23.6 ms respectively. Both used Q6_K weights and FP16 KV. The receipt includes p95 latency, serialized sizes, CPU and GPU parity checks, and backend versions. [Warm snapshot verification](build/verification.md)
+On an RTX 4050 Laptop GPU, 481-token Dory pages took 584.2 ms median to encode and 67.8 ms to load and mount from a warm filesystem cache. Qwen3.5 took 182.6 ms and 23.6 ms respectively. Both used Q6_K weights and FP16 KV. The receipt includes p95 latency, serialized sizes, CPU and GPU parity checks, and backend versions. [Warm snapshot verification](docs/verification.md)
 
 ## Recurrent hybrids
 
@@ -88,7 +90,7 @@ Call `fovea_kv_swa_info(h, &window)` in C or `swa_info()` in Python and Rust to 
 
 SWA handles default to SHARP pagination. Loading an SWA profile checks its full GGUF digest and records the calibrated gap in the process, keyed by digest and selected layers. Opening a matching handle snapshots that policy. A positive gap requires exact +16 reference logits on both the first post-gap token and its continuation, conserved attention, and correct greedy conflict recall in both orientations with an improvement over SHARP. Global NoPE and failed optical gates use `nope_paginate`. Each mount checks the requested delta and window again.
 
-The release checks cover Gemma calibration, window overflow, rollback and continuation after cache relocation. [Release verification](build/verification.md)
+The release checks cover Gemma calibration, window overflow, rollback and continuation after cache relocation. [Release verification](docs/verification.md)
 
 ## Build and calibrate
 
