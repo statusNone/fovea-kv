@@ -9,6 +9,10 @@ This library mounts verified text pages alongside a live llama.cpp stream. Band 
 - `rust/fovea-kv/` and `python/` expose the native interface. Update binding layouts alongside additive ABI changes. Native rollback, profile and architecture checks live in `tests/`.
 - Open untrusted files with `O_NOFOLLOW`. Verify strict hashes against the complete model or referenced payload. Preserve atomic rollback across Band-1 pool operations and stream failures, including injected allocation failures. Errors must leave the prior state usable.
 
+## Callback backend ABI
+
+Keep the v1 table layout and capability assignments stable. Match each new callback in Rust and Python. Keep model-specific loading in the example adapter and verify context ownership, optical routing and error rollback with the offline backend test. [Backend contract](docs/backends.md)
+
 ## Model behavior
 
 Tier 1 covers pure GQA, SWA-inclusive attention and the validated looped global NoPE layout. Tier 2 global-only recurrent hybrids can be sensitive to framing on short snippets. On hybrid recurrent memory backends, copy complete sequences with `llama_memory_seq_cp(mem, src, dst, -1, -1)`, as the hybrid branch of `ensure_band0_in_seq` does for resident sinks. Partial sequence copies can invalidate recurrent state.

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 2.2.0 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.3.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)
@@ -208,5 +208,24 @@ if(BUILD_TESTING)
     target_link_libraries(fovea_profile_test PRIVATE fovea_kv)
     add_test(NAME profile COMMAND fovea_profile_test "${CMAKE_SOURCE_DIR}/tests/synthetic.fovea.json")
     set_tests_properties(profile PROPERTIES ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+endif()
+
+if(BUILD_TESTING AND UNIX)
+    add_library(fovea_dory_adapter SHARED examples/dory_backend_adapter.c)
+    target_include_directories(fovea_dory_adapter PRIVATE include)
+    target_link_libraries(fovea_dory_adapter PRIVATE ${CMAKE_DL_LIBS})
+    add_executable(dory_backend_test tests/dory_backend_test.c)
+    target_link_libraries(dory_backend_test PRIVATE fovea_kv fovea_dory_adapter m)
+    add_test(NAME dory_backend COMMAND dory_backend_test)
+    set_tests_properties(dory_backend PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(backend_test tests/backend_test.c)
+    target_link_libraries(backend_test PRIVATE fovea_kv)
+    add_test(NAME backend COMMAND backend_test)
+    set_tests_properties(backend PROPERTIES ENVIRONMENT
         "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
 endif()

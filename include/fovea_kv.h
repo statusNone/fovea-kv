@@ -70,6 +70,8 @@ typedef enum fovea_kv_status {
     FOVEA_KV_ERR_OOM              = 12,
     FOVEA_KV_ERR_RING_FULL        = 13
 } fovea_kv_status_t;
+/* Extension code keeps exhaustive switches over the original enum valid. */
+#define FOVEA_KV_ERR_UNSUPPORTED ((fovea_kv_status_t)14)
 
 typedef enum fovea_kv_page_mode {
     FOVEA_KV_PAGE_INACTIVE = 0,
@@ -229,6 +231,67 @@ typedef struct fovea_kv_gen_result {
     fovea_kv_eplh_t         eplh;
     double                  elapsed_ms;
 } fovea_kv_gen_result_t;
+
+
+#define FOVEA_KV_BACKEND_ABI_V1 1u
+#define FOVEA_KV_CAP_PAGE_TABLE (UINT64_C(1) << 0)
+#define FOVEA_KV_CAP_ROPE_BOKEH (UINT64_C(1) << 1)
+#define FOVEA_KV_CAP_NOPE_DIMMER (UINT64_C(1) << 2)
+#define FOVEA_KV_CAP_GAZE (UINT64_C(1) << 3)
+#define FOVEA_KV_CAP_WSIG_TAP (UINT64_C(1) << 4)
+#define FOVEA_KV_CAP_EARLY_ABORT (UINT64_C(1) << 5)
+#define FOVEA_KV_CAP_ELASTIC_LOOPS (UINT64_C(1) << 6)
+#define FOVEA_KV_CAP_RECURRENT_ISOLATED (UINT64_C(1) << 7)
+#define FOVEA_KV_CAP_CKVP_WARM (UINT64_C(1) << 8)
+
+typedef fovea_kv_t fovea_kv_handle_t;
+
+/* One caller per handle. All borrowed buffers expire on callback return.
+ * On successful creation destroy(ctx) transfers to the handle. A null
+ * destroy borrows ctx until close. Callbacks must never unwind across C.
+ * encode returns an owned, initially unmounted page. Prefix tokens provide
+ * context and are excluded from the retained page. Page mutations must
+ * preserve the previous state on failure. Reset must recover a failed forward. Length queries use NULL/0. */
+typedef struct fovea_kv_backend_v1 {
+    size_t struct_size;
+    uint32_t abi_version;
+    uint64_t capabilities;
+    const char *name;
+    void (*destroy)(void *ctx);
+    const char *(*last_error)(void *ctx);
+    fovea_kv_status_t (*describe)(void *ctx, fovea_kv_model_info_t *model, fovea_kv_arch_info_t *arch);
+    fovea_kv_status_t (*tokenize)(void *ctx, const char *text, bool special, int32_t *ids, size_t cap, size_t *count);
+    fovea_kv_status_t (*detokenize)(void *ctx, const int32_t *ids, size_t n, char *text, size_t cap, size_t *length);
+    fovea_kv_status_t (*encode)(void *ctx, const int32_t *ids, size_t n, size_t prefix, void **page);
+    void (*release_page)(void *ctx, void *page);
+    size_t (*page_bytes)(void *ctx, const void *page);
+    fovea_kv_status_t (*mount)(void *ctx, void *page, int32_t pos_offset, float beta);
+    fovea_kv_status_t (*unmount)(void *ctx, void *page);
+    fovea_kv_status_t (*clear)(void *ctx);
+    fovea_kv_status_t (*reset)(void *ctx);
+    fovea_kv_status_t (*forward)(void *ctx, const int32_t *ids, size_t n, uint32_t k,
+                                 float *logits, size_t vocab_size, int32_t tap_layer,
+                                 float *last_hidden, size_t hidden_width);
+    /* Return token -1 with OK to stop at end-of-generation. */
+    fovea_kv_status_t (*sample)(void *ctx, const float *logits, size_t vocab_size, int32_t *token);
+    fovea_kv_status_t (*gaze)(void *ctx, const void *page, uint32_t layer, float *mass);
+    /* Isolated readout, preserving live stream and mounts. */
+    fovea_kv_status_t (*wsig)(void *ctx, const int32_t *ids, size_t n, uint32_t layer,
+                              bool early_abort, uint32_t k, float *out, size_t width);
+    fovea_kv_status_t (*save_ckvp)(void *ctx, const void *page, const char *path);
+    fovea_kv_status_t (*load_ckvp)(void *ctx, const char *path, void **page, fovea_kv_page_meta_t *meta);
+} fovea_kv_backend_v1_t;
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backend_v1_t *vtable,
+    void *ctx, const fovea_kv_config_t *cfg, fovea_kv_t **out);
+FOVEA_KV_API const char *fovea_kv_backend_name(const fovea_kv_t *h);
+FOVEA_KV_API uint64_t fovea_kv_backend_caps(const fovea_kv_t *h);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_beta(fovea_kv_t *h, const char *page_id, float beta);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_page_gaze(fovea_kv_t *h, const char *page_id, uint32_t layer, float *mass);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_page_bytes(fovea_kv_t *h, const char *id, size_t *out);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_forward_tokens(fovea_kv_t *h, const int32_t *ids, size_t n, uint32_t k);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *ids, size_t n,
+    uint32_t layer, bool early_abort, uint32_t k, float *out, size_t width);
 
 /* 1. Lifecycle & Metadata */
 FOVEA_KV_API uint32_t          fovea_kv_abi_version(void);

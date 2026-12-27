@@ -11,6 +11,17 @@ pub const FOVEA_KV_ABI_VERSION: u32 = 1;
 pub const FOVEA_KV_MAX_BOKEH_DELTA: i32 = 2048;
 pub const FOVEA_KV_SHA256_HEX_LEN: usize = 65;
 
+pub const FOVEA_KV_BACKEND_ABI_V1: u32 = 1;
+pub const FOVEA_KV_CAP_PAGE_TABLE: u64 = 1 << 0;
+pub const FOVEA_KV_CAP_ROPE_BOKEH: u64 = 1 << 1;
+pub const FOVEA_KV_CAP_NOPE_DIMMER: u64 = 1 << 2;
+pub const FOVEA_KV_CAP_GAZE: u64 = 1 << 3;
+pub const FOVEA_KV_CAP_WSIG_TAP: u64 = 1 << 4;
+pub const FOVEA_KV_CAP_EARLY_ABORT: u64 = 1 << 5;
+pub const FOVEA_KV_CAP_ELASTIC_LOOPS: u64 = 1 << 6;
+pub const FOVEA_KV_CAP_RECURRENT_ISOLATED: u64 = 1 << 7;
+pub const FOVEA_KV_CAP_CKVP_WARM: u64 = 1 << 8;
+
 pub mod sys {
     use std::os::raw::{c_char, c_double, c_float, c_int};
 
@@ -161,7 +172,155 @@ pub mod sys {
         pub elapsed_ms: c_double,
     }
 
+    #[repr(C)]
+    pub struct fovea_kv_backend_v1_t {
+        pub struct_size: usize,
+        pub abi_version: u32,
+        pub capabilities: u64,
+        pub name: *const c_char,
+        pub destroy: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        pub last_error: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> *const c_char>,
+        pub describe: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *mut fovea_kv_model_info_t,
+                *mut fovea_kv_arch_info_t,
+            ) -> c_int,
+        >,
+        pub tokenize: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const c_char,
+                bool,
+                *mut i32,
+                usize,
+                *mut usize,
+            ) -> c_int,
+        >,
+        pub detokenize: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const i32,
+                usize,
+                *mut c_char,
+                usize,
+                *mut usize,
+            ) -> c_int,
+        >,
+        pub encode: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const i32,
+                usize,
+                usize,
+                *mut *mut std::ffi::c_void,
+            ) -> c_int,
+        >,
+        pub release_page:
+            Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
+        pub page_bytes:
+            Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> usize>,
+        pub mount: Option<
+            unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, i32, f32) -> c_int,
+        >,
+        pub unmount:
+            Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> c_int>,
+        pub clear: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> c_int>,
+        pub reset: Option<unsafe extern "C" fn(*mut std::ffi::c_void) -> c_int>,
+        pub forward: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const i32,
+                usize,
+                u32,
+                *mut f32,
+                usize,
+                i32,
+                *mut f32,
+                usize,
+            ) -> c_int,
+        >,
+        pub sample: Option<
+            unsafe extern "C" fn(*mut std::ffi::c_void, *const f32, usize, *mut i32) -> c_int,
+        >,
+        pub gaze: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const std::ffi::c_void,
+                u32,
+                *mut f32,
+            ) -> c_int,
+        >,
+        pub wsig: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const i32,
+                usize,
+                u32,
+                bool,
+                u32,
+                *mut f32,
+                usize,
+            ) -> c_int,
+        >,
+        pub save_ckvp: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const std::ffi::c_void,
+                *const c_char,
+            ) -> c_int,
+        >,
+        pub load_ckvp: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *const c_char,
+                *mut *mut std::ffi::c_void,
+                *mut fovea_kv_page_meta_t,
+            ) -> c_int,
+        >,
+    }
+
     extern "C" {
+        pub fn fovea_kv_create_with_backend(
+            v: *const fovea_kv_backend_v1_t,
+            ctx: *mut std::ffi::c_void,
+            cfg: *const fovea_kv_config_t,
+            out: *mut *mut fovea_kv_handle,
+        ) -> c_int;
+        pub fn fovea_kv_backend_name(h: *const fovea_kv_handle) -> *const c_char;
+        pub fn fovea_kv_backend_caps(h: *const fovea_kv_handle) -> u64;
+        pub fn fovea_kv_pool_set_beta(
+            h: *mut fovea_kv_handle,
+            id: *const c_char,
+            beta: f32,
+        ) -> c_int;
+        pub fn fovea_kv_page_gaze(
+            h: *mut fovea_kv_handle,
+            id: *const c_char,
+            layer: u32,
+            mass: *mut f32,
+        ) -> c_int;
+        pub fn fovea_kv_pool_page_bytes(
+            h: *mut fovea_kv_handle,
+            id: *const c_char,
+            out: *mut usize,
+        ) -> c_int;
+        pub fn fovea_kv_forward_tokens(
+            h: *mut fovea_kv_handle,
+            ids: *const i32,
+            n: usize,
+            k: u32,
+        ) -> c_int;
+        pub fn fovea_kv_read_wsig(
+            h: *mut fovea_kv_handle,
+            ids: *const i32,
+            n: usize,
+            layer: u32,
+            early: bool,
+            k: u32,
+            out: *mut f32,
+            width: usize,
+        ) -> c_int;
         pub fn fovea_kv_abi_version() -> u32;
         pub fn fovea_kv_status_str(st: c_int) -> *const c_char;
         pub fn fovea_kv_load_profile(
@@ -346,6 +505,38 @@ impl fmt::Display for FoveaKvError {
 }
 
 impl std::error::Error for FoveaKvError {}
+
+/// Native status for an operation outside the selected backend's capabilities.
+pub const FOVEA_KV_ERR_UNSUPPORTED: i32 = 14;
+
+/// Preserves extension status codes without widening the legacy Status enum.
+#[derive(Debug)]
+pub struct BackendError {
+    pub code: i32,
+    pub message: String,
+}
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "backend error {}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for BackendError {}
+impl From<FoveaKvError> for BackendError {
+    fn from(err: FoveaKvError) -> Self {
+        Self {
+            code: err.status as i32,
+            message: err.message,
+        }
+    }
+}
+impl From<BackendError> for FoveaKvError {
+    fn from(err: BackendError) -> Self {
+        Self {
+            status: Status::from(err.code),
+            message: err.to_string(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -572,6 +763,24 @@ impl FoveaKv {
     }
 
     pub fn open(cfg: &Config) -> Result<Self, FoveaKvError> {
+        Self::open_internal(cfg, None)
+    }
+
+    /// # Safety
+    /// All callbacks and the context must satisfy the C ABI and remain valid
+    /// until Drop. On failure ownership stays with the caller.
+    pub unsafe fn with_backend(
+        cfg: &Config,
+        v: &sys::fovea_kv_backend_v1_t,
+        ctx: *mut std::ffi::c_void,
+    ) -> Result<Self, FoveaKvError> {
+        Self::open_internal(cfg, Some((v, ctx)))
+    }
+
+    fn open_internal(
+        cfg: &Config,
+        backend: Option<(&sys::fovea_kv_backend_v1_t, *mut std::ffi::c_void)>,
+    ) -> Result<Self, FoveaKvError> {
         let model_c = to_cstring(&cfg.model_path)?;
         let eplh_c = match &cfg.eplh_path {
             Some(p) if !p.is_empty() => Some(to_cstring(p)?),
@@ -599,17 +808,93 @@ impl FoveaKv {
 
         let mut handle: *mut sys::fovea_kv_handle = ptr::null_mut();
         let mut err_buf = [0 as c_char; 512];
-        let rc = unsafe { sys::fovea_kv_open(&raw, &mut handle, err_buf.as_mut_ptr(), err_buf.len()) };
+        let rc = match backend {
+            Some((v, ctx)) => unsafe {
+                sys::fovea_kv_create_with_backend(v, ctx, &raw, &mut handle)
+            },
+            None => unsafe {
+                sys::fovea_kv_open(&raw, &mut handle, err_buf.as_mut_ptr(), err_buf.len())
+            },
+        };
         if rc != 0 || handle.is_null() {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
+            let msg = unsafe {
+                CStr::from_ptr(if backend.is_some() {
+                    sys::fovea_kv_last_error(ptr::null_mut())
+                } else {
+                    err_buf.as_ptr()
+                })
+            }
+            .to_string_lossy()
+            .into_owned();
             return Err(FoveaKvError {
                 status: Status::from(rc),
                 message: msg,
             });
         }
         Ok(Self { handle })
+    }
+
+    pub fn backend_caps(&self) -> u64 {
+        unsafe { sys::fovea_kv_backend_caps(self.handle) }
+    }
+    pub fn backend_name(&self) -> String {
+        unsafe { CStr::from_ptr(sys::fovea_kv_backend_name(self.handle)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+    pub fn pool_set_beta(&mut self, id: &str, beta: f32) -> Result<(), BackendError> {
+        let id = to_cstring(id)?;
+        self.check_backend(unsafe { sys::fovea_kv_pool_set_beta(self.handle, id.as_ptr(), beta) })
+    }
+    pub fn page_gaze(&self, id: &str, layer: u32) -> Result<f32, BackendError> {
+        let id = to_cstring(id)?;
+        let mut mass = 0.0;
+        self.check_backend(unsafe {
+            sys::fovea_kv_page_gaze(self.handle, id.as_ptr(), layer, &mut mass)
+        })?;
+        Ok(mass)
+    }
+    pub fn pool_page_bytes(&self, id: &str) -> Result<usize, BackendError> {
+        let id = to_cstring(id)?;
+        let mut bytes = 0;
+        self.check_backend(unsafe {
+            sys::fovea_kv_pool_page_bytes(self.handle, id.as_ptr(), &mut bytes)
+        })?;
+        Ok(bytes)
+    }
+    pub fn forward_tokens(&mut self, ids: &[i32], k: u32) -> Result<(), BackendError> {
+        self.check_backend(unsafe {
+            sys::fovea_kv_forward_tokens(self.handle, ids.as_ptr(), ids.len(), k)
+        })
+    }
+    pub fn read_wsig(
+        &mut self,
+        ids: &[i32],
+        layer: u32,
+        early_abort: bool,
+        k: u32,
+    ) -> Result<Vec<f32>, BackendError> {
+        let mut out = vec![0.0; self.model_info()?.n_embd as usize];
+        self.check_backend(unsafe {
+            sys::fovea_kv_read_wsig(
+                self.handle,
+                ids.as_ptr(),
+                ids.len(),
+                layer,
+                early_abort,
+                k,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        })?;
+        Ok(out)
+    }
+
+    fn check_backend(&self, rc: c_int) -> Result<(), BackendError> {
+        self.check(rc).map_err(|err| BackendError {
+            code: rc,
+            message: err.message,
+        })
     }
 
     fn check(&self, rc: c_int) -> Result<(), FoveaKvError> {

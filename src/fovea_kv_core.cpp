@@ -1893,7 +1893,17 @@ struct FoveaFaultTelemetry {
 FoveaFaultTelemetry g_fovea_fault_telemetry{};
 #endif
 
+#include "backend_driver.h"
+
 struct fovea_kv_handle {
+    std::unique_ptr<BackendDriver> backend;
+    fovea_kv_status_t backend_status(fovea_kv_status_t st) {
+        if (st != FOVEA_KV_OK) {
+            const char *detail = backend->api.last_error ? backend->api.last_error(backend->ctx) : nullptr;
+            set_err_cstr(detail && *detail ? detail : fovea_kv_status_str(st));
+        }
+        return st;
+    }
     llama_model *model = nullptr;
     llama_context *ctx = nullptr;
     const llama_vocab *vocab = nullptr;
@@ -3764,11 +3774,14 @@ std::vector<std::vector<uint8_t>> test_live_sequence_images(fovea_kv_t *h) {
 /* ============================== Public C ABI ============================== */
 extern "C" {
 
+#include "backend_api.inc"
+
 FOVEA_KV_API uint32_t fovea_kv_abi_version(void) {
     return FOVEA_KV_ABI_VERSION;
 }
 
 FOVEA_KV_API const char *fovea_kv_status_str(fovea_kv_status_t st) {
+    if (st == FOVEA_KV_ERR_UNSUPPORTED) return "UNSUPPORTED";
     switch (st) {
         case FOVEA_KV_OK:                   return "OK";
         case FOVEA_KV_ERR_INVALID_ARG:      return "INVALID_ARG";
@@ -4017,7 +4030,7 @@ FOVEA_KV_API void fovea_kv_close(fovea_kv_t *h) {
 }
 
 FOVEA_KV_API const char *fovea_kv_last_error(fovea_kv_t *h) {
-    if (!h) return "null handle";
+    if (!h) return backend_open_error;
     return h->last_error;
 }
 
@@ -4042,6 +4055,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_model_info(fovea_kv_t *h, fovea_kv_model
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!out) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        *out = b.model; out->open_nvidia_fds = count_open_nvidia_fds(); return FOVEA_KV_OK;
+    }
     std::memset(out, 0, sizeof(*out));
     out->n_layer = h->n_layer;
     out->n_embd = h->n_embd;
@@ -4063,6 +4080,17 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!utf8_text) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "utf8_text must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        std::vector<int32_t> ids;
+        auto st = b.tokens(utf8_text, ids);
+        if (st != FOVEA_KV_OK) return h->backend_status(st);
+        if ((b.cfg.band0_sink_cap && ids.size() > b.cfg.band0_sink_cap) || !b.pages.empty() || b.valid_logits)
+            return h->backend_status(FOVEA_KV_ERR_INVALID_ARG);
+        b.sinks.swap(ids);
+        if (out_n_tokens) *out_n_tokens = b.sinks.size();
+        return FOVEA_KV_OK;
+    }
     const std::string txt(utf8_text);
     if (!is_valid_utf8(txt)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in sinks_text");
     const std::vector<llama_token> toks = tokenize_text(h->vocab, txt, false);
@@ -4117,6 +4145,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_hud(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!utf8_text) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "utf8_text must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+    }
     if (n_spans > 0u && !spans) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "null spans with n_spans > 0");
     if (n_spans > MAX_HUD_SPANS) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "too many HUD spans");
 
@@ -4209,6 +4240,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     if (!utf8_text) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "utf8_text must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.encode(page_id, utf8_text, out_meta));
+    }
     const std::string pid(page_id);
     const std::string txt(utf8_text);
     if (!is_valid_utf8(txt)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in page_text");
@@ -4232,7 +4267,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
         if (ls != FOVEA_KV_OK) return ls;
     }
 
-    /* Stage cleanly onto staging_seq with RAII cleanup + LoRA restoration on any exception! */
+    /* Populate staging_seq with RAII cleanup + LoRA restoration on any exception! */
     llama_memory_t mem = llama_get_memory(h->ctx);
     llama_memory_seq_rm(mem, h->staging_seq, -1, -1);
 
@@ -4332,6 +4367,19 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_get_wsig(fovea_kv_t *h,
     const char *pid_err = nullptr;
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        auto it = b.pages.find(page_id);
+        if (it == b.pages.end()) return h->backend_status(FOVEA_KV_ERR_NOT_FOUND);
+        const auto &p = it->second;
+        if (!p.meta.wsig_dim || p.payload->ids.empty()) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+        if (out_dim) *out_dim = p.meta.wsig_dim;
+        if (!out_vec) return FOVEA_KV_OK;
+        if (cap < p.meta.wsig_dim) return h->backend_status(FOVEA_KV_ERR_BUFFER_TOO_SMALL);
+        return h->backend_status(b.tap(p.payload->ids.data() + p.payload->prefix,
+            p.payload->ids.size() - p.payload->prefix, b.model.resolved_wsig_layer,
+            b.has(FOVEA_KV_CAP_EARLY_ABORT), 1, out_vec));
+    }
     auto it = h->pool.find(std::string(page_id));
     if (it == h->pool.end()) return h->fail_cstr(FOVEA_KV_ERR_NOT_FOUND, "unknown page_id");
     const size_t dim = it->second.wsig.size();
@@ -4351,6 +4399,13 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_get_page_meta(fovea_kv_t *h,
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     if (!out_meta) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out_meta must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        auto it = b.pages.find(page_id);
+        if (it == b.pages.end()) return h->backend_status(FOVEA_KV_ERR_NOT_FOUND);
+        *out_meta = it->second.meta;
+        return FOVEA_KV_OK;
+    }
     auto it = h->pool.find(std::string(page_id));
     if (it == h->pool.end()) return h->fail_cstr(FOVEA_KV_ERR_NOT_FOUND, "unknown page_id");
     fovea_kv_handle::fill_page_meta(it->second, out_meta);
@@ -4366,6 +4421,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_state(fovea_kv_t *h,
     const char *pid_err = nullptr;
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.focus(page_id, mode, rope_delta, 0));
+    }
     if (h->swa_window && mode == FOVEA_KV_PAGE_BOKEH && !h->tap.sweep &&
         (!h->arch.rope_bokeh_supported || rope_delta != h->swa_delta))
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "SWA BOKEH requires a calibrated delta");
@@ -4594,6 +4653,13 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_save_ckvp(fovea_kv_t *h,
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     if (!path || path[0] == '\0') return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "path must be non-empty");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        if (!b.api.save_ckvp) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+        auto it = b.pages.find(page_id);
+        if (it == b.pages.end()) return h->backend_status(FOVEA_KV_ERR_NOT_FOUND);
+        return h->backend_status(b.api.save_ckvp(b.ctx, it->second.handle, path));
+    }
     auto it = h->pool.find(std::string(page_id));
     if (it == h->pool.end()) return h->fail_cstr(FOVEA_KV_ERR_NOT_FOUND, "unknown page_id");
     const PoolPage &p = it->second;
@@ -4629,6 +4695,29 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     if (!path || path[0] == '\0') return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "path must be non-empty");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        if (!b.api.load_ckvp) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+        if (b.pages.count(page_id) || b.pages.size() >= b.cfg.band1_max_slots) return h->backend_status(FOVEA_KV_ERR_POOL_FULL);
+        auto remaining = b.cfg.band1_pool_cap - b.stats().band1_pinned_tokens;
+        auto payload = std::make_shared<BackendDriver::Payload>(b);
+        auto it = b.pages.try_emplace(page_id).first;
+        auto &p = it->second;
+        auto st = b.api.load_ckvp(b.ctx, path, &p.handle, &p.meta);
+        if (st == FOVEA_KV_OK && (!p.handle || !p.meta.n_tokens || p.meta.n_tokens > remaining ||
+                p.meta.mode != FOVEA_KV_PAGE_INACTIVE ||
+                !std::memchr(p.meta.content_sha256, 0, sizeof(p.meta.content_sha256)))) {
+            if (p.handle) b.api.release_page(b.ctx, p.handle);
+            st = FOVEA_KV_ERR_CORRUPT;
+        }
+        if (st != FOVEA_KV_OK) b.pages.erase(it);
+        else {
+            payload->handle = p.handle;
+            p.payload = std::move(payload);
+            if (out_meta) *out_meta = p.meta;
+        }
+        return h->backend_status(st);
+    }
     if (h->arch.is_hybrid) return load_warm(*h, page_id, path, out_meta);
     uint32_t n_tokens = 0u;
     uint8_t content_sha[32] = {0};
@@ -4646,7 +4735,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     const fovea_kv_status_t pre = h->precheck_pool_admission(pid, n_tokens);
     if (pre != FOVEA_KV_OK) return pre;
 
-    /* Stage cleanly onto staging_seq with RAII cleanup so existing slots & LRU victims remain
+    /* Populate staging_seq with RAII cleanup so existing slots & LRU victims remain
      * untouched on any error or exception! */
     llama_memory_t mem = llama_get_memory(h->ctx);
     llama_memory_seq_rm(mem, h->staging_seq, -1, -1);
@@ -4927,6 +5016,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_evict(fovea_kv_t *h, const char *pa
     const char *pid_err = nullptr;
     if (!validate_page_id(page_id, pid_err)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, pid_err);
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.evict(page_id));
+    }
     return h->evict_page_internal(std::string(page_id));
     FOVEA_C_CATCH_HANDLE(h)
 }
@@ -4934,6 +5027,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_evict(fovea_kv_t *h, const char *pa
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_clear(fovea_kv_t *h) {
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.clear());
+    }
     llama_memory_t mem = llama_get_memory(h->ctx);
     fovea_kv_handle::Seq0TxSnapshot snap;
     std::string snap_err;
@@ -4975,6 +5072,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_stats(fovea_kv_t *h, fovea_kv_stats
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!out) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        *out = b.stats(); return FOVEA_KV_OK;
+    }
     std::memset(out, 0, sizeof(*out));
     out->kv_active = h->cur_kv_active;
     out->logical_pos = h->cur_logical_pos;
@@ -4998,6 +5099,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_begin(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!prompt_utf8) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "prompt_utf8 must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.prompt(prompt_utf8, true, nullptr, out_kv_active));
+    }
     const std::string prompt(prompt_utf8);
     if (!is_valid_utf8(prompt)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in prompt");
 
@@ -5100,6 +5205,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_append(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!utf8_text) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "utf8_text must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.prompt(utf8_text, false, out_n_tokens, out_kv_active));
+    }
     if (!h->stream_active) return h->fail_cstr(FOVEA_KV_ERR_NOT_INITIALIZED, "call fovea_kv_stream_begin first");
 
     const std::string txt(utf8_text);
@@ -5209,6 +5318,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
     if (!cfg || !out) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "cfg and out must be non-null");
     std::memset(out, 0, sizeof(*out));
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.generate(*cfg, *out));
+    }
     if (!h->stream_active || !h->has_valid_logits) {
         return h->fail_cstr(FOVEA_KV_ERR_NOT_INITIALIZED, "call fovea_kv_stream_begin before generate");
     }
@@ -5500,6 +5613,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_evict_ring(fovea_kv_t *h,
                                                           uint32_t *out_kv_active) {
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     FOVEA_C_TRY
+    if (h->backend) {
+        return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+    }
     if (!h->stream_active || h->stream_toks.empty()) {
         if (out_dropped) *out_dropped = 0u;
         if (out_kv_active) *out_kv_active = h->cur_kv_active;
@@ -5586,6 +5702,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_evict_ring(fovea_kv_t *h,
 FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_reset(fovea_kv_t *h) {
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.reset());
+    }
     fovea_kv_handle::Seq0TxSnapshot snap;
     std::string snap_err;
     const uint64_t reset_shadow_need = static_cast<uint64_t>(h->sink_toks.size())
@@ -5633,6 +5753,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_lora_register(fovea_kv_t *h,
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid slot_id or gguf_path");
     }
     FOVEA_C_TRY
+    if (h->backend) {
+        return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+    }
     const std::string path(gguf_path);
     auto itp = h->lora_paths.find(slot_id);
     if (itp != h->lora_paths.end() && itp->second == path && h->lora_slots.count(slot_id)) {
@@ -5668,6 +5791,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_lora_set_active(fovea_kv_t *h,
                                                         float scale) {
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     FOVEA_C_TRY
+    if (h->backend) {
+        return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+    }
     return h->set_lora_internal(slot_id, scale);
     FOVEA_C_CATCH_HANDLE(h)
 }
@@ -5681,6 +5807,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_tokenize(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!utf8_text || !out_n) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "utf8_text and out_n must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.api.tokenize(b.ctx, utf8_text, add_special, out_ids, cap, out_n));
+    }
     const std::string txt(utf8_text);
     if (!is_valid_utf8(txt)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in tokenize");
     const std::vector<llama_token> toks = tokenize_text(h->vocab, txt, add_special);
@@ -5701,6 +5831,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_detokenize(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!out_len || (n > 0u && !ids)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out_len (and ids when n > 0) must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        return h->backend_status(b.api.detokenize(b.ctx, ids, n, out_utf8, cap, out_len));
+    }
     std::string rebuilt;
     rebuilt.reserve(n * 4u);
     for (size_t i = 0; i < n; ++i) {
@@ -5725,6 +5859,14 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_get_logits(fovea_kv_t *h,
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!out_n) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out_n must be non-null");
     FOVEA_C_TRY
+    if (h->backend) {
+        auto &b = *h->backend;
+        if (!b.valid_logits) return h->backend_status(FOVEA_KV_ERR_NOT_INITIALIZED);
+        *out_n = b.logits.size();
+        if (out_logits && cap < *out_n) return h->backend_status(FOVEA_KV_ERR_BUFFER_TOO_SMALL);
+        if (out_logits) std::copy(b.logits.begin(), b.logits.end(), out_logits);
+        return FOVEA_KV_OK;
+    }
     if (!h->has_valid_logits) return h->fail_cstr(FOVEA_KV_ERR_NOT_INITIALIZED, "no valid logits available");
     *out_n = h->vocab_size;
     if (!out_logits) return FOVEA_KV_OK;

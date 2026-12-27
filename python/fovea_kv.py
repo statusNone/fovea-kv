@@ -43,6 +43,7 @@ class FoveaKVStatus(IntEnum):
     ERR_INTERNAL = 11
     ERR_OOM = 12
     ERR_RING_FULL = 13
+    ERR_UNSUPPORTED = 14
 
 
 class ArchKind(IntEnum):
@@ -239,8 +240,56 @@ class _CGenResult(ctypes.Structure):
     ]
 
 
+class BackendV1(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t), ("abi_version", ctypes.c_uint32),
+        ("capabilities", ctypes.c_uint64), ("name", ctypes.c_char_p),
+        ("destroy", ctypes.CFUNCTYPE(None, ctypes.c_void_p)),
+        ("last_error", ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)),
+        ("describe", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_CModelInfo), ctypes.POINTER(_CArchInfo))),
+        ("tokenize", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))),
+        ("detokenize", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_char), ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t))),
+        ("encode", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p))),
+        ("release_page", ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)),
+        ("page_bytes", ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p)),
+        ("mount", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_float)),
+        ("unmount", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)),
+        ("clear", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)),
+        ("reset", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)),
+        ("forward", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t)),
+        ("sample", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.POINTER(ctypes.c_int32))),
+        ("gaze", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float))),
+        ("wsig", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t)),
+        ("save_ckvp", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)),
+        ("load_ckvp", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_CPageMeta))),
+    ]
+
+
+FOVEA_KV_BACKEND_ABI_V1 = 1
+FOVEA_KV_CAP_PAGE_TABLE = 1 << 0
+FOVEA_KV_CAP_ROPE_BOKEH = 1 << 1
+FOVEA_KV_CAP_NOPE_DIMMER = 1 << 2
+FOVEA_KV_CAP_GAZE = 1 << 3
+FOVEA_KV_CAP_WSIG_TAP = 1 << 4
+FOVEA_KV_CAP_EARLY_ABORT = 1 << 5
+FOVEA_KV_CAP_ELASTIC_LOOPS = 1 << 6
+FOVEA_KV_CAP_RECURRENT_ISOLATED = 1 << 7
+FOVEA_KV_CAP_CKVP_WARM = 1 << 8
+
+
 def _bind_lib(lib_path: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(lib_path))
+    handle = ctypes.c_void_p
+    lib.fovea_kv_create_with_backend.argtypes = [ctypes.POINTER(BackendV1), handle, ctypes.POINTER(_CConfig), ctypes.POINTER(handle)]
+    lib.fovea_kv_backend_caps.argtypes = [handle]
+    lib.fovea_kv_backend_caps.restype = ctypes.c_uint64
+    lib.fovea_kv_backend_name.argtypes = [handle]
+    lib.fovea_kv_backend_name.restype = ctypes.c_char_p
+    lib.fovea_kv_pool_set_beta.argtypes = [handle, ctypes.c_char_p, ctypes.c_float]
+    lib.fovea_kv_pool_page_bytes.argtypes = [handle, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.fovea_kv_forward_tokens.argtypes = [handle, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32]
+    lib.fovea_kv_page_gaze.argtypes = [handle, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+    lib.fovea_kv_read_wsig.argtypes = [handle, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
     lib.fovea_kv_abi_version.argtypes = []
     lib.fovea_kv_abi_version.restype = ctypes.c_uint32
     lib.fovea_kv_status_str.argtypes = [ctypes.c_int]
@@ -453,6 +502,8 @@ class FoveaKVDirect:
         lib_path: str | Path = DEFAULT_LIB_PATH,
         profile: Optional[str | Path] = None,
         strict_hash: bool = False,
+        backend: Optional[BackendV1] = None,
+        backend_ctx: Optional[ctypes.c_void_p] = None,
     ) -> None:
         self._lib = _bind_lib(Path(lib_path))
         self._h = ctypes.c_void_p(0)
@@ -482,9 +533,43 @@ class FoveaKVDirect:
         cfg.enable_taps = bool(enable_taps)
 
         err_buf = ctypes.create_string_buffer(512)
+        self._backend = backend
+        self._backend_ctx = backend_ctx
+        if backend is not None:
+            self._check(self._lib.fovea_kv_create_with_backend(ctypes.byref(backend), backend_ctx, ctypes.byref(cfg), ctypes.byref(self._h)))
+            return
         st = self._lib.fovea_kv_open(ctypes.byref(cfg), ctypes.byref(self._h), err_buf, len(err_buf))
         if st != FoveaKVStatus.OK or not self._h.value:
             raise FoveaKVError(st, err_buf.value.decode("utf-8", errors="replace"))
+
+    def backend_name(self) -> str:
+        return self._lib.fovea_kv_backend_name(self._h).decode()
+
+    def backend_caps(self) -> int:
+        return self._lib.fovea_kv_backend_caps(self._h)
+
+    def pool_set_beta(self, page_id: str, beta: float) -> None:
+        self._check(self._lib.fovea_kv_pool_set_beta(self._h, _cstr_bytes(page_id), beta))
+
+    def pool_page_bytes(self, page_id: str) -> int:
+        size = ctypes.c_size_t()
+        self._check(self._lib.fovea_kv_pool_page_bytes(self._h, _cstr_bytes(page_id), ctypes.byref(size)))
+        return size.value
+
+    def forward_tokens(self, ids: Sequence[int], k: int = 1) -> None:
+        buf = (ctypes.c_int32 * len(ids))(*ids)
+        self._check(self._lib.fovea_kv_forward_tokens(self._h, buf, len(ids), k))
+
+    def page_gaze(self, page_id: str, layer: int) -> float:
+        mass = ctypes.c_float()
+        self._check(self._lib.fovea_kv_page_gaze(self._h, _cstr_bytes(page_id), layer, ctypes.byref(mass)))
+        return mass.value
+
+    def read_wsig(self, ids: Sequence[int], layer: int, early_abort: bool = False, k: int = 1) -> List[float]:
+        buf = (ctypes.c_int32 * len(ids))(*ids)
+        out = (ctypes.c_float * self.model_info()["n_embd"])()
+        self._check(self._lib.fovea_kv_read_wsig(self._h, buf, len(ids), layer, early_abort, k, out, len(out)))
+        return list(out)
 
     def _check(self, st: int) -> None:
         if st != FoveaKVStatus.OK:
