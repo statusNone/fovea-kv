@@ -4698,7 +4698,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     if (h->backend) {
         auto &b = *h->backend;
         if (!b.api.load_ckvp) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
-        if (b.pages.count(page_id) || b.pages.size() >= b.cfg.band1_max_slots) return h->backend_status(FOVEA_KV_ERR_POOL_FULL);
+        if (b.pages.count(page_id)) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "duplicate page_id");
+        if (b.pages.size() >= b.cfg.band1_max_slots) return h->backend_status(FOVEA_KV_ERR_POOL_FULL);
         auto remaining = b.cfg.band1_pool_cap - b.stats().band1_pinned_tokens;
         auto payload = std::make_shared<BackendDriver::Payload>(b);
         auto it = b.pages.try_emplace(page_id).first;

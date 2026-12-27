@@ -87,8 +87,11 @@ FOVEA_KV_API uint64_t fovea_kv_backend_caps(const fovea_kv_t *h) {
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_beta(fovea_kv_t *h, const char *id, float beta) {
     if (!h)
         return FOVEA_KV_ERR_INVALID_ARG;
-    if (!id || !std::isfinite(beta) || beta < 0)
-        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid page or beta");
+    const char *reason = nullptr;
+    if (!validate_page_id(id, reason))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, reason);
+    if (!std::isfinite(beta) || beta < 0)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "beta must be finite and nonnegative");
     if (!(fovea_kv_backend_caps(h) & FOVEA_KV_CAP_NOPE_DIMMER))
         return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend has no NoPE dimmer");
     FOVEA_C_TRY
@@ -111,7 +114,16 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_page_gaze(fovea_kv_t *h, const char *id,
         return h->backend_status(FOVEA_KV_ERR_NOT_FOUND);
     if (layer >= b.model.n_layer)
         return h->backend_status(FOVEA_KV_ERR_INVALID_ARG);
-    return h->backend_status(b.api.gaze(b.ctx, it->second.handle, layer, mass));
+    float value = std::numeric_limits<float>::quiet_NaN();
+    auto st = b.api.gaze(b.ctx, it->second.handle, layer, &value);
+    if (st != FOVEA_KV_OK)
+        return h->backend_status(st);
+    if (!std::isfinite(value) || value < 0) {
+        *mass = 0;
+        return h->fail_cstr(FOVEA_KV_ERR_NONFINITE, "backend gaze mass must be finite and nonnegative");
+    }
+    *mass = value;
+    return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)
 }
 FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *ids, size_t n,

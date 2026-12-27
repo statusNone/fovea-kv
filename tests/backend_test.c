@@ -9,7 +9,8 @@ typedef fovea_kv_status_t Status;
 typedef struct {
   unsigned sequence, fail_after;
   unsigned destroy, release, mount, unmount, clear, k, abort;
-  float beta;
+  float beta, gaze_mass;
+  bool rope;
 } Mock;
 static void destroy(void *ctx) { ((Mock *)ctx)->destroy++; }
 static const char *error(void *ctx) {
@@ -18,7 +19,7 @@ static const char *error(void *ctx) {
 }
 static Status describe(void *ctx, fovea_kv_model_info_t *m,
                        fovea_kv_arch_info_t *arch) {
-  (void)ctx;
+  arch->rope_bokeh_supported = ((Mock *)ctx)->rope;
   m->n_layer = arch->n_layer = 3;
   m->vocab_size = 4;
   m->n_embd = 2;
@@ -113,10 +114,9 @@ static Status sample(void *ctx, const float *logits, size_t width,
   return FOVEA_KV_OK;
 }
 static Status gaze(void *ctx, const void *p, uint32_t l, float *mass) {
-  (void)ctx;
   (void)p;
   (void)l;
-  *mass = 0.75f;
+  *mass = ((Mock *)ctx)->gaze_mass;
   return FOVEA_KV_OK;
 }
 static Status wsig(void *ctx, const int32_t *ids, size_t n, uint32_t l,
@@ -136,8 +136,70 @@ static Status wsig(void *ctx, const int32_t *ids, size_t n, uint32_t l,
       return 1;                                                                \
     }                                                                          \
   } while (0)
+static int check_gaze(fovea_kv_t *h, Mock *m) {
+  const float invalid[] = {NAN, INFINITY, -0.25f};
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+    float output = 99;
+    m->gaze_mass = invalid[i];
+    CHECK(fovea_kv_page_gaze(h, "p", 1, &output) == FOVEA_KV_ERR_NONFINITE);
+    CHECK(output == 0 && strstr(fovea_kv_last_error(h), "gaze"));
+  }
+  return 0;
+}
+
+static int check_span(fovea_kv_t *h, Mock *m) {
+  // Two one-token pages in a context of six positions.
+  CHECK(!fovea_kv_pool_set_state(h, "q", FOVEA_KV_PAGE_BOKEH, 1));
+  CHECK(!fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_SHARP, 0));
+  unsigned calls = m->mount;
+  CHECK(fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_BOKEH, 4) ==
+        FOVEA_KV_ERR_CTX_FULL);
+  CHECK(m->mount == calls);
+  CHECK(!fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_BOKEH, 2));
+  CHECK(!fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_BOKEH, 3));
+  CHECK(fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_BOKEH, 4) ==
+        FOVEA_KV_ERR_CTX_FULL);
+  CHECK(m->mount == calls + 2);
+  fovea_kv_stats_t stats;
+  CHECK(!fovea_kv_pool_stats(h, &stats) && stats.logical_pos == 6 &&
+        stats.kv_active == 2);
+  int32_t id = 1;
+  CHECK(fovea_kv_forward_tokens(h, &id, 1, 1) == FOVEA_KV_ERR_CTX_FULL);
+  CHECK(!fovea_kv_pool_set_state(h, "p", FOVEA_KV_PAGE_SHARP, 0));
+  CHECK(!fovea_kv_forward_tokens(h, &id, 1, 1));
+  return 0;
+}
+
+static Status unexpected_save(void *ctx, const void *page, const char *path) {
+  (void)ctx;
+  (void)page;
+  (void)path;
+  return FOVEA_KV_ERR_IO;
+}
+static Status unexpected_load(void *ctx, const char *path, void **page,
+                              fovea_kv_page_meta_t *meta) {
+  (void)ctx;
+  (void)path;
+  (void)page;
+  (void)meta;
+  return FOVEA_KV_ERR_IO;
+}
+static int check_load(fovea_kv_t *h) {
+  CHECK(fovea_kv_pool_load_ckvp(h, "p", "unused", NULL) ==
+        FOVEA_KV_ERR_INVALID_ARG);
+  CHECK(fovea_kv_pool_load_ckvp(h, "new", "unused", NULL) ==
+        FOVEA_KV_ERR_POOL_FULL);
+  return 0;
+}
+static int check_ids(fovea_kv_t *h) {
+  CHECK(fovea_kv_pool_set_beta(h, "", 0) == FOVEA_KV_ERR_INVALID_ARG);
+  CHECK(fovea_kv_pool_set_beta(h, "p\n", 0) == FOVEA_KV_ERR_INVALID_ARG);
+  CHECK(fovea_kv_pool_set_beta(h, "unknown", 0) == FOVEA_KV_ERR_NOT_FOUND);
+  return 0;
+}
+
 int main(void) {
-  Mock m = {0};
+  Mock m = {.gaze_mass = 0.75f};
   fovea_kv_config_t cfg;
   fovea_kv_config_default(&cfg);
   fovea_kv_t *h = NULL;
@@ -247,5 +309,20 @@ int main(void) {
   CHECK(fovea_kv_pool_set_beta(h, "p", 0) == FOVEA_KV_ERR_UNSUPPORTED);
   fovea_kv_close(h);
   CHECK(m.destroy == 2);
-  return 0;
+  cfg.band1_max_slots = 2;
+  cfg.n_ctx = 6;
+  m.rope = true;
+  table.capabilities |= FOVEA_KV_CAP_ROPE_BOKEH | FOVEA_KV_CAP_NOPE_DIMMER |
+                        FOVEA_KV_CAP_CKVP_WARM;
+  table.save_ckvp = unexpected_save;
+  table.load_ckvp = unexpected_load;
+  CHECK(!fovea_kv_create_with_backend(&table, &m, &cfg, &h));
+  CHECK(!fovea_kv_pool_encode_page(h, "p", "x", NULL));
+  CHECK(!fovea_kv_pool_encode_page(h, "q", "y", NULL));
+  int failures = check_ids(h);
+  failures += check_load(h);
+  failures += check_span(h, &m);
+  failures += check_gaze(h, &m);
+  fovea_kv_close(h);
+  return failures != 0;
 }

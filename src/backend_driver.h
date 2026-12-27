@@ -88,10 +88,13 @@ struct BackendDriver {
         for (const auto &entry : pages) {
             const auto &meta = entry.second.meta;
             s.band1_pinned_tokens += meta.n_tokens;
-            if (meta.mode != FOVEA_KV_PAGE_INACTIVE)
+            if (meta.mode != FOVEA_KV_PAGE_INACTIVE) {
                 s.band1_mounted_tokens += meta.n_tokens;
+                s.logical_pos += meta.rope_delta;
+            }
         }
-        s.logical_pos = s.kv_active = s.band0_tokens + s.band1_mounted_tokens + s.band2_tokens;
+        s.kv_active = s.band0_tokens + s.band1_mounted_tokens + s.band2_tokens;
+        s.logical_pos += s.kv_active;
         return s;
     }
     fovea_kv_status_t encode(const char *id, const char *text, fovea_kv_page_meta_t *out) {
@@ -137,15 +140,22 @@ struct BackendDriver {
         if (it == pages.end())
             return FOVEA_KV_ERR_NOT_FOUND;
         auto &p = it->second;
-        if (mode != FOVEA_KV_PAGE_INACTIVE && p.meta.mode == FOVEA_KV_PAGE_INACTIVE &&
-            uint64_t(stats().logical_pos) + p.meta.n_tokens + (delta > 0 ? delta : 0) > cfg.n_ctx)
-            return FOVEA_KV_ERR_CTX_FULL;
         if (mode != FOVEA_KV_PAGE_BOKEH && mode != FOVEA_KV_PAGE_SHARP && mode != FOVEA_KV_PAGE_INACTIVE)
             return FOVEA_KV_ERR_INVALID_ARG;
         if (mode == FOVEA_KV_PAGE_BOKEH && !has(FOVEA_KV_CAP_ROPE_BOKEH))
             return FOVEA_KV_ERR_UNSUPPORTED;
         if (mode == FOVEA_KV_PAGE_BOKEH ? (delta < 1 || delta > 2048) : delta != 0)
             return FOVEA_KV_ERR_INVALID_ARG;
+        if (mode != FOVEA_KV_PAGE_INACTIVE) {
+            // The current span already contains the tokens and gap of a mounted page.
+            uint64_t span = stats().logical_pos;
+            if (p.meta.mode == FOVEA_KV_PAGE_INACTIVE)
+                span += p.meta.n_tokens;
+            else
+                span -= p.meta.rope_delta;
+            if (span + uint32_t(delta) > cfg.n_ctx)
+                return FOVEA_KV_ERR_CTX_FULL;
+        }
         if (mode == FOVEA_KV_PAGE_INACTIVE && p.meta.mode == mode)
             return FOVEA_KV_OK;
         auto index = std::find_if(mounts.begin(), mounts.end(),
@@ -469,7 +479,9 @@ struct BackendDriver {
         tx.committed = true;
         result.n_tokens = ids.size();
         result.text_len = text.size();
-        result.kv_active = result.logical_pos = stats().kv_active;
+        const auto usage = stats();
+        result.kv_active = usage.kv_active;
+        result.logical_pos = usage.logical_pos;
         return FOVEA_KV_OK;
     }
 };
