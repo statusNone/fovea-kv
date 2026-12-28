@@ -31,7 +31,7 @@ An unsupported optical operation returns `FOVEA_KV_ERR_UNSUPPORTED`.
 The callback stream supports greedy sampling. Generation results include the requested page gaze and final token signature when the backend advertises the corresponding capabilities. A forward with a non-null hidden output captures the last token at the requested layer. Its sampler can return token -1
 to indicate end-of-generation. Read attention with `fovea_kv_page_gaze` after
 a forward. Use `fovea_kv_read_wsig` for a single-layer signature with optional
-early exit and loop count. Use `fovea_kv_forward_tokens` for raw Band-2 input
+early exit and loop count. For retrieval, `fovea_kv_query_wsig` reads the first greedy continuation with the configured sinks and an empty Band 1. On end-of-generation it returns the final prompt signature. The active stream and its page mounts are preserved. Use `fovea_kv_forward_tokens` for raw Band-2 input
 and reset before changing its loop count. Query payload sizes using
 `fovea_kv_pool_page_bytes`. CKVP save and load are paired optional callbacks.
 Snapshot implementations must validate the model identity and payload before
@@ -63,3 +63,11 @@ On a CPU run with the Dory 2.0 4B Q6_K model, the closed-book answer was
 at beta pairs (0, 1) and (1, 0) produced `Wave` and `Steel`, respectively.
 The first page received L26 gaze masses of 0.0967 and 0.0332 in the conflict
 arms. The process reported zero NVIDIA descriptors and zero Band-2 excerpt tokens.
+
+Set callback readout layers and loop depth on a fresh handle with
+`fovea_kv_set_backend_layers` and `fovea_kv_set_backend_loops`. The Dory
+example targets the fixed Dory 2.0 4B layout because the bare-metal ABI has no
+model metadata query. For depth 2–4, pass the same depth to
+`dory_adapter_open_loops` and the handle. Page encoding caches a sink-conditioned
+signature. Reading that signature only copies the stored vector. A warm-save
+callback must serialize its immutable page while preserving the live stream.

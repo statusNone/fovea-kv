@@ -40,11 +40,16 @@ struct BackendDriver {
         void *handle = nullptr;
         fovea_kv_page_meta_t meta{};
         float beta = 0;
+        uint64_t last_used = 0;
+        std::vector<float> wsig;
     };
     std::map<std::string, Page> pages;
     std::vector<int32_t> sinks;
     std::vector<float> logits;
     uint32_t stream_tokens = 0;
+    uint64_t clock = 0, evictions = 0;
+    uint32_t loop_depth = 1;
+    std::vector<float> last_hidden;
     bool valid_logits = false;
     bool owns = false;
     BackendDriver(const fovea_kv_backend_v1_t &table, void *context, const fovea_kv_config_t &config)
@@ -83,6 +88,7 @@ struct BackendDriver {
         s.band1_pool_cap = cfg.band1_pool_cap;
         s.slots_max = cfg.band1_max_slots;
         s.slots_used = pages.size();
+        s.evictions_total = evictions;
         s.band0_tokens = sinks.size();
         s.band2_tokens = stream_tokens;
         for (const auto &entry : pages) {
@@ -107,9 +113,25 @@ struct BackendDriver {
         if (pages.count(id))
             return FOVEA_KV_ERR_INVALID_ARG;
         auto s = stats();
-        if (pages.size() >= cfg.band1_max_slots ||
-            ids.size() > cfg.band1_pool_cap - s.band1_pinned_tokens)
+        if (ids.size() > cfg.band1_pool_cap)
             return FOVEA_KV_ERR_POOL_FULL;
+        std::vector<decltype(pages.begin())> victims;
+        if (pages.size() >= cfg.band1_max_slots ||
+            ids.size() + s.band1_pinned_tokens > cfg.band1_pool_cap) {
+            if (!cfg.auto_evict_lru) return FOVEA_KV_ERR_POOL_FULL;
+            for (auto it = pages.begin(); it != pages.end(); ++it)
+                if (it->second.meta.mode == FOVEA_KV_PAGE_INACTIVE) victims.push_back(it);
+            std::sort(victims.begin(), victims.end(), [](auto a, auto b) {
+                return a->second.last_used < b->second.last_used;
+            });
+            size_t used = 0;
+            while (pages.size() - used >= cfg.band1_max_slots ||
+                   ids.size() + s.band1_pinned_tokens > cfg.band1_pool_cap) {
+                if (used == victims.size()) return FOVEA_KV_ERR_POOL_FULL;
+                s.band1_pinned_tokens -= victims[used++]->second.meta.n_tokens;
+            }
+            victims.resize(used);
+        }
         if (ids.size() + sinks.size() > cfg.n_ctx)
             return FOVEA_KV_ERR_CTX_FULL;
         Page page;
@@ -124,15 +146,27 @@ struct BackendDriver {
         page.payload = std::make_shared<Payload>(*this);
         page.payload->ids = ids;
         page.payload->prefix = sinks.size();
-        auto it = pages.emplace(id, page).first;
+        if (page.meta.wsig_dim) {
+            page.wsig.resize(page.meta.wsig_dim);
+            st = tap(ids.data(), ids.size(), model.resolved_wsig_layer,
+                     has(FOVEA_KV_CAP_EARLY_ABORT), loop_depth, page.wsig.data());
+            if (st != FOVEA_KV_OK) return st;
+        }
+        auto it = pages.emplace(id, std::move(page)).first;
         st = api.encode(ctx, ids.data(), ids.size(), sinks.size(), &it->second.handle);
         if (st != FOVEA_KV_OK || !it->second.handle) {
             pages.erase(it);
             return st == FOVEA_KV_OK ? FOVEA_KV_ERR_CORRUPT : st;
         }
         it->second.payload->handle = it->second.handle;
+        it->second.last_used = ++clock;
+        for (auto victim : victims) {
+            retire(victim->second);
+            pages.erase(victim);
+            ++evictions;
+        }
         if (out)
-            *out = page.meta;
+            *out = it->second.meta;
         return FOVEA_KV_OK;
     }
     fovea_kv_status_t focus(const char *id, fovea_kv_page_mode_t mode, int32_t delta, float beta) {
@@ -175,6 +209,7 @@ struct BackendDriver {
             p.meta.mode = mode;
             p.meta.rope_delta = delta;
             p.beta = beta;
+            p.last_used = ++clock;
         }
         return st;
     }
@@ -241,13 +276,16 @@ struct BackendDriver {
     bool restore() {
         if (api.reset(ctx) != FOVEA_KV_OK)
             return false;
-        const std::vector<Mount> *current = &mounts;
+        const std::vector<Mount> empty;
+        if (api.clear(ctx) != FOVEA_KV_OK) return false;
+        const std::vector<Mount> *current = &empty;
         for (const auto &frame : history) {
             if (!same_mounts(*current, frame.mounts) && replay_mounts(frame.mounts) != FOVEA_KV_OK)
                 return false;
             current = &frame.mounts;
             if (api.forward(ctx, frame.ids.data(), frame.ids.size(), frame.loops, logits.data(),
-                            logits.size(), -1, nullptr, 0) != FOVEA_KV_OK)
+                            logits.size(), last_hidden.empty() ? -1 : int32_t(model.resolved_wsig_layer),
+                            last_hidden.empty() ? nullptr : last_hidden.data(), last_hidden.size()) != FOVEA_KV_OK)
                 return false;
         }
         if (!same_mounts(*current, mounts) && replay_mounts(mounts) != FOVEA_KV_OK)
@@ -286,8 +324,9 @@ struct BackendDriver {
         }
     };
     fovea_kv_status_t advance(const int32_t *ids, size_t n, uint32_t loops = 1,
-                              float *hidden = nullptr) {
-        history.push_back({loops, mounts, std::vector<int32_t>(ids, ids + n)});
+                              float *hidden = nullptr, bool sinks_only = false) {
+        history.push_back({loops, sinks_only ? std::vector<Mount>{} : mounts, std::vector<int32_t>(ids, ids + n)});
+        if (!hidden && !last_hidden.empty()) hidden = last_hidden.data();
         return api.forward(ctx, ids, n, loops, logits.data(), logits.size(),
                            hidden ? int32_t(model.resolved_wsig_layer) : -1, hidden,
                            hidden ? model.n_embd : 0);
@@ -317,14 +356,23 @@ struct BackendDriver {
         // committed batches. This also works on engines with one sequence.
         if (!api.wsig)
             return FOVEA_KV_ERR_UNSUPPORTED;
-        if (history.empty() && mounts.empty())
-            return api.wsig(ctx, ids, n, layer, early, loops, out, model.n_embd);
+        for (size_t i = 0; i < n; ++i)
+            if (ids[i] < 0 || uint32_t(ids[i]) >= model.vocab_size)
+                return FOVEA_KV_ERR_INVALID_ARG;
+        auto read = [&] {
+            auto st = api.wsig(ctx, ids, n, layer, early, loops, out, model.n_embd);
+            if (st == FOVEA_KV_OK &&
+                !std::all_of(out, out + model.n_embd, [](float x) { return std::isfinite(x); }))
+                return FOVEA_KV_ERR_NONFINITE;
+            return st;
+        };
+        if (history.empty() && mounts.empty()) return read();
         auto st = api.reset(ctx);
         if (st == FOVEA_KV_OK)
             st = api.clear(ctx);
         if (st == FOVEA_KV_OK)
-            st = api.wsig(ctx, ids, n, layer, early, loops, out, model.n_embd);
-        if (replay_mounts(mounts) != FOVEA_KV_OK || !restore()) {
+            st = read();
+        if (!restore()) {
             valid_logits = false;
             return FOVEA_KV_ERR_INTERNAL;
         }
@@ -341,7 +389,10 @@ struct BackendDriver {
             if (st != FOVEA_KV_OK)
                 return st;
             if (!sinks.empty()) {
-                st = advance(sinks.data(), sinks.size());
+                st = api.clear(ctx);
+                if (st == FOVEA_KV_OK)
+                    st = advance(sinks.data(), sinks.size(), loop_depth, nullptr, true);
+                if (st == FOVEA_KV_OK) st = replay_mounts(mounts);
                 if (st != FOVEA_KV_OK)
                     return st;
                 valid_logits = true;
@@ -354,7 +405,7 @@ struct BackendDriver {
             }
         } else if (!valid_logits)
             return FOVEA_KV_ERR_NOT_INITIALIZED;
-        st = feed(ids.data(), ids.size());
+        st = ids.empty() && !begin ? FOVEA_KV_OK : feed(ids.data(), ids.size(), loop_depth);
         if (st == FOVEA_KV_OK) {
             tx.committed = true;
             if (active)
@@ -369,7 +420,9 @@ struct BackendDriver {
             return FOVEA_KV_ERR_NOT_INITIALIZED;
         if (!gen.max_tokens || gen.max_tokens > cfg.n_ctx)
             return FOVEA_KV_ERR_INVALID_ARG;
-        if (gen.temperature != 0 || gen.n_stop_seqs || gen.force_text)
+        if (!std::isfinite(gen.temperature)) return FOVEA_KV_ERR_NONFINITE;
+        if (gen.temperature < 0) return FOVEA_KV_ERR_INVALID_ARG;
+        if (gen.temperature > 1e-6f || gen.n_stop_seqs || gen.force_text)
             return FOVEA_KV_ERR_UNSUPPORTED;
         if (!std::isfinite(gen.top_p) || gen.top_p <= 0 || gen.top_p > 1)
             return FOVEA_KV_ERR_INVALID_ARG;
@@ -391,6 +444,10 @@ struct BackendDriver {
         std::string text;
         StreamTransaction tx(*this, false);
         for (size_t i = 0; i < gen.max_tokens; ++i) {
+            if (cfg.band2_ring_cap && stream_tokens >= cfg.band2_ring_cap) {
+                result.stop_reason = FOVEA_KV_STOP_RING_LIMIT;
+                break;
+            }
             int32_t token = -1;
             auto st = api.sample(ctx, logits.data(), logits.size(), &token);
             if (st != FOVEA_KV_OK)
@@ -430,6 +487,11 @@ struct BackendDriver {
                 row.sum += mass;
             }
             ids.push_back(token);
+            if (!hidden.empty()) last_hidden = hidden;
+            if (cfg.band2_ring_cap && stream_tokens == cfg.band2_ring_cap) {
+                result.stop_reason = FOVEA_KV_STOP_RING_LIMIT;
+                break;
+            }
         }
         result.token_ids =
             static_cast<int32_t *>(std::malloc(std::max<size_t>(1, ids.size()) * sizeof(int32_t)));
@@ -441,7 +503,8 @@ struct BackendDriver {
         if (!ids.empty())
             std::memcpy(result.token_ids, ids.data(), ids.size() * sizeof(int32_t));
         std::memcpy(result.text, text.c_str(), text.size() + 1);
-        if (!ids.empty() && !hidden.empty()) {
+        if (!hidden.empty()) {
+            if (ids.empty()) hidden = last_hidden;
             if (!std::all_of(hidden.begin(), hidden.end(), [](float x) { return std::isfinite(x); })) {
                 fovea_kv_gen_result_free(&result);
                 return FOVEA_KV_ERR_NONFINITE;

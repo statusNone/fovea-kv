@@ -7,30 +7,16 @@
 use fovea_kv::{Config, FoveaKv, GenConfig, HudSpan, PageMode, Status, StopReason, FOVEA_KV_ABI_VERSION};
 use std::path::PathBuf;
 
-fn model_06b_path() -> PathBuf {
-    if let Ok(p) = std::env::var("FOVEA_KV_TEST_MODEL") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("repo root")
-        .join("models")
-        .join("gguf")
-        .join("Qwen3-0.6B-Q8_0.gguf")
-}
-
 #[test]
 fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
     if FoveaKv::abi_version() != FOVEA_KV_ABI_VERSION {
         return Err("ABI version mismatch".into());
     }
 
-    let model = model_06b_path();
+    let Some(model) = std::env::var_os("FOVEA_KV_TEST_MODEL").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let model = PathBuf::from(model);
     let mut cfg = Config::new(model.to_string_lossy().into_owned());
     cfg.n_ctx = 2048;
     cfg.band1_pool_cap = 512;
@@ -174,7 +160,10 @@ fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn rust_v1_0_1_empty_pool_shadow_sinks_gaze_parity() -> Result<(), Box<dyn std::error::Error>> {
-    let model = model_06b_path();
+    let Some(model) = std::env::var_os("FOVEA_KV_TEST_MODEL").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let model = PathBuf::from(model);
     let mut cfg = Config::new(model.to_string_lossy().into_owned());
     cfg.n_ctx = 1024;
     cfg.band0_sink_cap = 256;

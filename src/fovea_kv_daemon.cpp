@@ -426,7 +426,7 @@ int main(int argc, char **argv) {
     fovea_kv_config_t cfg{};
     fovea_kv_config_default(&cfg);
     std::string model_path;
-    std::string eplh_path;
+    std::string eplh_path, profile_path;
 
     auto bad_num = [](const std::string &flag, const std::string &val) -> int {
         std::cerr << "Invalid value for " << flag << ": " << val << "\n";
@@ -441,6 +441,7 @@ int main(int argc, char **argv) {
             return true;
         };
         if (a == "--model") { if (!next(model_path)) return 2; }
+        else if (a == "--profile") { if (!next(profile_path)) return 2; }
         else if (a == "--eplh") { if (!next(eplh_path)) return 2; }
         else if (a == "--n-ctx") {
             std::string v; if (!next(v)) return 2;
@@ -492,6 +493,12 @@ int main(int argc, char **argv) {
 
     fovea_kv_t *h = nullptr;
     char err_buf[512] = {0};
+    int32_t delta = 0;
+    if (!profile_path.empty()) {
+        auto rc = fovea_kv_load_profile(profile_path.c_str(), true, &cfg, &delta);
+        if (rc != FOVEA_KV_OK) { std::cerr << "profile: " << fovea_kv_status_str(rc) << '\n'; return 1; }
+    }
+    bool used = false;
     const fovea_kv_status_t open_st = fovea_kv_open(&cfg, &h, err_buf, sizeof(err_buf));
     if (open_st != FOVEA_KV_OK || !h) {
         std::cerr << "fovea_kv_open failed (" << fovea_kv_status_str(open_st) << "): " << err_buf << "\n";
@@ -554,6 +561,79 @@ int main(int argc, char **argv) {
                       << ",\"open_nvidia_fds\":" << mi.open_nvidia_fds << "}\n" << std::flush;
             continue;
         }
+        if (cmd == "load_profile") {
+            std::string path;
+            bool strict = true;
+            if (!req_str(req, "path", path, err) || !opt_bool(req, "strict_hash", strict, err)) {
+                reply_err("INVALID_ARG", err); continue;
+            }
+            if (used) { reply_err("INVALID_ARG", "load the profile before configuring pages or streams"); continue; }
+            auto next = cfg;
+            auto rc = fovea_kv_load_profile(path.c_str(), strict, &next, &delta);
+            fovea_kv_t *replacement = nullptr;
+            if (rc == FOVEA_KV_OK) rc = fovea_kv_open(&next, &replacement, err_buf, sizeof(err_buf));
+            if (rc != FOVEA_KV_OK) { reply_err(fovea_kv_status_str(rc), "failed to apply profile"); continue; }
+            fovea_kv_close(h);
+            h = replacement;
+            cfg = next;
+            std::cout << "{\"ok\":true,\"bokeh_delta\":" << delta << "}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "arch_info") {
+            fovea_kv_arch_info_t a{};
+            auto rc = fovea_kv_arch_info(h, &a);
+            if (rc != FOVEA_KV_OK) { reply_err(fovea_kv_status_str(rc), fovea_kv_last_error(h)); continue; }
+            std::cout << "{\"ok\":true,\"arch_kind\":" << a.arch_kind << ",\"n_layer\":" << a.n_layer
+                      << ",\"n_global_attn_layers\":" << a.n_global_attn_layers
+                      << ",\"is_hybrid\":" << (a.is_hybrid ? "true" : "false")
+                      << ",\"is_nope\":" << (a.is_nope ? "true" : "false")
+                      << ",\"rope_bokeh_supported\":" << (a.rope_bokeh_supported ? "true" : "false")
+                      << ",\"kv_bytes_per_token\":" << a.kv_bytes_per_token << ",\"global_attn_layers\":[";
+            bool comma = false;
+            for (uint32_t i = 0; i < a.n_layer; ++i) {
+                if (!(a.global_attn_mask[i / 64] & (UINT64_C(1) << (i % 64)))) continue;
+                if (comma) std::cout << ",";
+                std::cout << i;
+                comma = true;
+            }
+            std::cout << "]}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "swa_info") {
+            uint32_t window = 0;
+            auto rc = fovea_kv_swa_info(h, &window);
+            if (rc != FOVEA_KV_OK) { reply_err(fovea_kv_status_str(rc), fovea_kv_last_error(h)); continue; }
+            std::cout << "{\"ok\":true,\"window\":" << window << "}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "get_logits") {
+            std::vector<float> logits(minfo.vocab_size);
+            size_t n = 0;
+            auto rc = fovea_kv_get_logits(h, logits.data(), logits.size(), &n);
+            if (rc != FOVEA_KV_OK) { reply_err(fovea_kv_status_str(rc), fovea_kv_last_error(h)); continue; }
+            std::ostringstream out;
+            out << "{\"ok\":true,\"logits\":[";
+            for (size_t i = 0; i < n; ++i) {
+                if (i) out << ",";
+                append_f64(out, logits[i], 9);
+            }
+            std::cout << out.str() << "]}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "pool_get_page_meta") {
+            std::string id;
+            if (!req_str(req, "page_id", id, err)) { reply_err("INVALID_ARG", err); continue; }
+            fovea_kv_page_meta_t meta{};
+            auto rc = fovea_kv_pool_get_page_meta(h, id.c_str(), &meta);
+            if (rc != FOVEA_KV_OK) { reply_err(fovea_kv_status_str(rc), fovea_kv_last_error(h)); continue; }
+            std::ostringstream out;
+            out << "{\"ok\":true,";
+            emit_meta_fields(out, meta);
+            std::cout << out.str() << "}\n" << std::flush;
+            continue;
+        }
+        if (cmd == "set_sinks_text" || cmd == "set_hud" || cmd == "pool_encode_page" ||
+            cmd == "pool_load_ckvp" || cmd == "stream_begin" || cmd == "lora_register") used = true;
         if (cmd == "set_sinks_text") {
             std::string text;
             if (!req_str(req, "text", text, err)) { reply_err("INVALID_ARG", err); continue; }

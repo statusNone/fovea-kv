@@ -289,6 +289,9 @@ def _run_security_regressions(tdp: Path, errors: List[str]) -> Dict[str, Any]:
 
     # B3 (enable_taps=False): forged n_tokens must STILL fail token-span check with ERR_CORRUPT and keep seq 0 healthy!
     with FoveaKVDirect(MODEL_06B, n_ctx=512, band1_pool_cap=64, band1_max_slots=4, ngl=0, threads=4, enable_taps=False) as kv_notap:
+        meta = kv_notap.pool_encode_page("source", "one two three four five six")
+        kv_notap.pool_save_ckvp("source", valid_ckvp)
+        _forge_ckvp_ntokens(valid_ckvp, forged_ckvp, 1 if meta["n_tokens"] > 1 else 2)
         try:
             kv_notap.pool_load_ckvp("p_forged_off", forged_ckvp)
         except FoveaKVError as exc:

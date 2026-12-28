@@ -2,12 +2,12 @@
 use std::env;
 use std::path::PathBuf;
 
-fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let root_dir = manifest_dir
         .parent()
         .and_then(|p| p.parent())
-        .expect("fovea-kv root dir")
+        .ok_or("missing fovea-kv root directory")?
         .to_path_buf();
     let lib_dir = match env::var("FOVEA_KV_LIB_DIR") {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
@@ -21,4 +21,5 @@ fn main() {
     println!("cargo:rerun-if-changed={}", lib_path.display());
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=fovea_kv");
+    Ok(())
 }

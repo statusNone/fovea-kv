@@ -564,7 +564,7 @@ static bool compute_model_content_fingerprint(
     uint32_t vocab_size,
     uint32_t wsig_layer,
     uint8_t out[32],
-    std::string &err, char *raw_sha = nullptr, uint8_t *binary_sha = nullptr
+    std::string &err, char *raw_sha = nullptr, uint8_t *binary_sha = nullptr, bool taps = true
 ) {
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) { err = "EVP_MD_CTX_new failed"; return false; }
@@ -588,6 +588,7 @@ static bool compute_model_content_fingerprint(
                                   std::to_string(vocab_size) + ":" +
                                   std::to_string(wsig_layer);
     feed_str(shape_tag);
+    if (!taps) feed_str("disabled-signature-tap");
 
     /* 2. RoPE configuration & all GGUF model metadata key/value strings */
     const int32_t rope_type = static_cast<int32_t>(llama_model_rope_type(model));
@@ -1078,6 +1079,7 @@ struct TapContext {
         llama_pos logical_pos = 0;
         int32_t adj = 0;
         uint32_t swa_cell = 0;
+        llama_seq_id owner = 0;
     };
     bool bridge_pos_active = false;
     int32_t bridge_pos_val = 0;
@@ -1108,10 +1110,11 @@ struct TapContext {
     }
     std::vector<int32_t> tmp_k_shift;
 
-    void clear_k_shift_cancel_all() noexcept {
-        pending_k_shift_cancel.clear();
-        k_shift_applied = false;
-        k_shift_last_src1.fill(nullptr);
+    void discard_sequence(llama_seq_id seq) noexcept {
+        pending_k_shift_cancel.erase(
+            std::remove_if(pending_k_shift_cancel.begin(), pending_k_shift_cancel.end(),
+                           [seq](const auto &entry) { return entry.owner == seq; }),
+            pending_k_shift_cancel.end());
     }
 
     void prune_k_shift_cancel_ge(llama_pos p_min) noexcept {
@@ -1847,7 +1850,17 @@ struct HudSpanSpec {
     uint32_t tok_end = 0u;
 };
 
+static bool read_page_image(llama_context *ctx, llama_seq_id seq, std::vector<uint8_t> &bytes) {
+    const size_t size = llama_state_seq_get_size(ctx, seq);
+    if (!size || size > CKVP_MAX_FILE_BYTES) return false;
+    bytes.resize(size);
+    return llama_state_seq_get_data(ctx, bytes.data(), size, seq) == size;
+}
+
 struct PoolPage {
+    // FP16 RoPE shifts are lossy. Preserve the exact position-zero image on first relocation.
+    std::vector<uint8_t> canonical_image;
+    bool has_shifted = false;
     std::vector<llama_token> tokens;
     llama_pos cached_start = 0;
     uint64_t sink_revision = 0;
@@ -1935,7 +1948,7 @@ struct fovea_kv_handle {
     char digest[FOVEA_KV_SHA256_HEX_LEN]{};
     uint8_t model_fingerprint[32] = {0};
     uint8_t model_sha[32]{};
-    bool split_hybrid = false;
+
 
     TapContext tap;
     EplhRuntime eplh;
@@ -2030,13 +2043,11 @@ struct fovea_kv_handle {
         if (llama_split_prefix(prefix.data(), prefix.size(), path, 0, count) <= 0)
             throw std::invalid_argument("invalid GGUF split filename");
         std::vector<uint8_t> global_layers(n_layer, 0);
-        std::vector<std::array<uint8_t, 32>> hashes(count);
+
         for (int j = 0; j < count; ++j) {
             if (llama_split_path(shard.data(), shard.size(), prefix.data(), j, count) <= 0)
                 throw std::invalid_argument("invalid GGUF shard path");
-            std::string err;
-            uint64_t size = 0;
-            if (!model_digest(shard.data(), hashes[j], size, err, true)) throw std::runtime_error(err);
+
             if (j == 0) continue;
             std::unique_ptr<gguf_context, decltype(&gguf_free)> part(
                 gguf_init_from_file(shard.data(), {true, nullptr}), gguf_free);
@@ -2046,8 +2057,7 @@ struct fovea_kv_handle {
                 if (gguf_find_tensor(part.get(), name.c_str()) >= 0) global_layers[layer] = 1;
             }
         }
-        if (!sha256_buf(reinterpret_cast<const uint8_t *>(hashes.data()), hashes.size() * 32, model_sha))
-            throw std::runtime_error("cannot bind split GGUF digests");
+
         return global_layers;
     }
 
@@ -2138,7 +2148,7 @@ struct fovea_kv_handle {
                 throw std::invalid_argument("invalid loop layout");
         }
         auto other_global = arch.is_hybrid ? inspect_hybrid_shards(path, meta.get()) : std::vector<uint8_t>{};
-        split_hybrid = !other_global.empty();
+
         for (uint32_t i = 0; i < n_layer; ++i) {
             if (!tap.sliding.empty() && tap.sliding[i]) continue;
             const auto tensor = "blk." + std::to_string(i) + ".attn_output.weight";
@@ -2507,10 +2517,11 @@ struct fovea_kv_handle {
 
                 /* Advance logical KV pos of the newly decoded cell from cur_max+1 -> start_pos,
                  * and schedule exact -gap cancellation on build_graph_shift since K is already at start_pos. */
+                tap.pending_k_shift_cancel.reserve(tap.pending_k_shift_cancel.size() + 1);
                 llama_memory_seq_add(mem, seq_id, batch_pos, batch_pos + 1, gap);
                 tap.pending_k_shift_cancel.push_back(
                     TapContext::PendingKShiftCancel{new_cell, start_pos, -static_cast<int32_t>(gap),
-                                                    static_cast<uint32_t>(tap.bridge_swa_cell)}
+                                                    static_cast<uint32_t>(tap.bridge_swa_cell), seq_id}
                 );
                 if (only_one) return true;
                 off = 1u;
@@ -2656,7 +2667,7 @@ struct fovea_kv_handle {
         }
         if (out_seq_mutated) *out_seq_mutated = true;
         llama_memory_seq_rm(mem, target_seq, -1, -1);
-        tap.clear_k_shift_cancel_all();
+        tap.discard_sequence(target_seq);
         sink_phys_cells.clear();
         if (!decode_chunked(sink_toks.data(), sink_toks.size(), 0, target_seq,
                             false, false, false, false, false, false, 0u,
@@ -2874,6 +2885,7 @@ struct fovea_kv_handle {
             if (snap.old_revision != sink_revision) llama_memory_seq_rm(llama_get_memory(ctx), sink_seq(snap.old_revision), -1, -1);
             const llama_seq_id old_active = active_seq;
             active_seq = snap.shadow_seq;
+            tap.discard_sequence(old_active);
             llama_memory_seq_rm(llama_get_memory(ctx), old_active, -1, -1);
             snap.shadow_built = false;
         }
@@ -2921,7 +2933,10 @@ struct fovea_kv_handle {
         sink_phys_cells.swap(snap.saved_sink_phys_cells);
         hud_phys_cells.swap(snap.saved_hud_phys_cells);
         stream_phys_cells.swap(snap.saved_stream_phys_cells);
-        tap.pending_k_shift_cancel.swap(snap.saved_k_shift_cancel);
+        if (snap.use_shadow_seq)
+            tap.discard_sequence(snap.shadow_seq);
+        else
+            tap.pending_k_shift_cancel.swap(snap.saved_k_shift_cancel);
         cached_logits.swap(snap.saved_logits);
         std::swap(tap.last_gaze, snap.saved_tap_gaze);
         tap.last_wsig_vec.swap(snap.saved_tap_wsig);
@@ -3112,7 +3127,7 @@ struct fovea_kv_handle {
         }
         if (on_shadow) {
             llama_memory_seq_rm(mem, dst_seq, -1, -1);
-            tap.clear_k_shift_cancel_all();
+            tap.discard_sequence(dst_seq);
         }
         const bool new_sinks = arch.is_hybrid && !band0_resident;
         if (!ensure_band0_in_seq(dst_seq, err, snap_opt ? &snap_opt->seq0_mutated : nullptr)) return false;
@@ -3130,7 +3145,7 @@ struct fovea_kv_handle {
         if (!on_shadow) {
             if (n_b0 == 0u) {
                 llama_memory_seq_rm(mem, dst_seq, -1, -1);
-                tap.clear_k_shift_cancel_all();
+                tap.discard_sequence(dst_seq);
             } else {
                 llama_memory_seq_rm(mem, dst_seq, static_cast<llama_pos>(n_b0), -1);
                 tap.prune_k_shift_cancel_ge(static_cast<llama_pos>(n_b0));
@@ -3160,7 +3175,23 @@ struct fovea_kv_handle {
             } else {
                 const llama_pos src_min = llama_memory_seq_pos_min(mem, p->seq_id);
                 const llama_pos shift = static_cast<llama_pos>(cur_pos) - src_min;
-                if (shift != 0) llama_memory_seq_add(mem, p->seq_id, -1, -1, shift);
+                if (shift != 0) {
+                    if (src_min == 0 && !p->has_shifted && p->canonical_image.empty()) {
+                        std::vector<uint8_t> image;
+                        // Oversized pages remain mountable even when CKVP cannot serialize them.
+                        const size_t size = llama_state_seq_get_size(ctx, p->seq_id);
+                        if (size <= CKVP_MAX_FILE_BYTES) {
+                            image.resize(size);
+                            if (!size || llama_state_seq_get_data(ctx, image.data(), size, p->seq_id) != size) {
+                                err = "cannot preserve canonical page image";
+                                return false;
+                            }
+                            p->canonical_image.swap(image);
+                        }
+                    }
+                    llama_memory_seq_add(mem, p->seq_id, -1, -1, shift);
+                    p->has_shifted = true;
+                }
                 llama_memory_seq_cp(mem, p->seq_id, dst_seq, -1, -1);
             }
             p->mounted_pos_min = static_cast<int32_t>(cur_pos);
@@ -3224,6 +3255,12 @@ struct fovea_kv_handle {
             has_valid_logits = true;
             capture_live_logits_noexcept();
         }
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+        if (on_shadow && fault_env_enabled("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE")) {
+            err = "injected failure after shadow decode";
+            return false;
+        }
+#endif
         return true;
     }
 
@@ -3634,7 +3671,7 @@ bool read_profile_bytes(const char *path, std::vector<uint8_t> &data) {
     return read_file_strict(path, FOVEA_KV_PROFILE_CAP - 1, data, error, O_NOFOLLOW);
 }
 
-bool model_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uint64_t &fsz,
+static bool file_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uint64_t &fsz,
                   std::string &err, bool allow_cache) {
     struct ModelFileHashEntry {
         uint64_t size = 0u;
@@ -3730,6 +3767,44 @@ bool model_digest(const char *model_path, std::array<uint8_t, 32> &file_sha, uin
         ::close(fd);
     }
     return true;
+}
+
+bool model_digest(const char *path, std::array<uint8_t, 32> &digest, uint64_t &size,
+                  std::string &err, bool allow_cache) {
+    if (!file_digest(path, digest, size, err, allow_cache)) return false;
+    int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { err = "cannot inspect model metadata"; return false; }
+    auto close_file = [](FILE *f) { std::fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> file(::fdopen(fd, "rb"), close_file);
+    if (!file) { ::close(fd); err = "cannot inspect model metadata"; return false; }
+    char magic[4];
+    if (std::fread(magic, 1, sizeof(magic), file.get()) != sizeof(magic) ||
+        std::memcmp(magic, "GGUF", 4) != 0) return true;
+    std::rewind(file.get());
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(
+        gguf_init_from_file_ptr(file.get(), {true, nullptr}), gguf_free);
+    if (!meta) { err = "invalid GGUF metadata"; return false; }
+    const auto key = gguf_find_key(meta.get(), "split.count");
+    if (key < 0) return true;
+    if (gguf_get_kv_type(meta.get(), key) != GGUF_TYPE_UINT16) {
+        err = "invalid GGUF split count"; return false;
+    }
+    const int count = gguf_get_val_u16(meta.get(), key);
+    if (count <= 1) return count == 1;
+    std::vector<char> prefix(std::strlen(path) + 1), name(prefix.size());
+    if (llama_split_prefix(prefix.data(), prefix.size(), path, 0, count) <= 0) {
+        err = "expected first GGUF shard"; return false;
+    }
+    std::vector<std::array<uint8_t, 32>> shards(count);
+    shards.front() = digest;
+    for (int i = 1; i < count; ++i) {
+        uint64_t bytes;
+        if (llama_split_path(name.data(), name.size(), prefix.data(), i, count) <= 0 ||
+            !file_digest(name.data(), shards[i], bytes, err, allow_cache)) return false;
+        if (bytes > UINT64_MAX - size) { err = "GGUF size overflow"; return false; }
+        size += bytes;
+    }
+    return sha256_buf(reinterpret_cast<const uint8_t *>(shards.data()), shards.size() * 32, digest.data());
 }
 
 // A legacy config carries only the two selected layer indices. Bind the
@@ -3940,7 +4015,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
                                            h->n_layer, h->n_embd, h->n_head, h->n_head_kv,
                                            h->vocab_size, h->resolved_wsig_layer,
                                            h->model_fingerprint, fp_err, h->digest,
-                                           h->split_hybrid ? nullptr : h->model_sha)) {
+                                           h->model_sha, h->enable_taps)) {
         write_err_buf_cstr(err_buf, err_cap, fp_err.c_str());
         delete h;
         return FOVEA_KV_ERR_IO;
@@ -4123,6 +4198,16 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
         }
     } sinks_vec_guard{h, &prev_sinks, true};
 
+    struct RetiredPages {
+        fovea_kv_handle &h;
+        decltype(h.pool) pages;
+        bool committed = false;
+        ~RetiredPages() {
+            if (!committed && !pages.empty()) h.pool.swap(pages);
+        }
+    } retired{*h, {}};
+    if (h->swa_window && toks != h->sink_toks)
+        retired.pages.swap(h->pool);
     h->sink_toks = toks;
     h->band0_resident = false;
     std::string err;
@@ -4132,6 +4217,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
     h->sink_uses_adapter = !h->sink_toks.empty() && h->active_lora_slot >= 0;
     sinks_vec_guard.active = false;
     seq_guard.commit();
+    for (auto &entry : retired.pages)
+        llama_memory_seq_rm(llama_get_memory(h->ctx), entry.second.seq_id, -1, -1);
+    retired.committed = true;
     if (out_n_tokens) *out_n_tokens = static_cast<uint32_t>(h->sink_toks.size());
     return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)
@@ -4372,13 +4460,12 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_get_wsig(fovea_kv_t *h,
         auto it = b.pages.find(page_id);
         if (it == b.pages.end()) return h->backend_status(FOVEA_KV_ERR_NOT_FOUND);
         const auto &p = it->second;
-        if (!p.meta.wsig_dim || p.payload->ids.empty()) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
+        if (p.wsig.empty()) return h->backend_status(FOVEA_KV_ERR_UNSUPPORTED);
         if (out_dim) *out_dim = p.meta.wsig_dim;
         if (!out_vec) return FOVEA_KV_OK;
         if (cap < p.meta.wsig_dim) return h->backend_status(FOVEA_KV_ERR_BUFFER_TOO_SMALL);
-        return h->backend_status(b.tap(p.payload->ids.data() + p.payload->prefix,
-            p.payload->ids.size() - p.payload->prefix, b.model.resolved_wsig_layer,
-            b.has(FOVEA_KV_CAP_EARLY_ABORT), 1, out_vec));
+        std::copy(p.wsig.begin(), p.wsig.end(), out_vec);
+        return FOVEA_KV_OK;
     }
     auto it = h->pool.find(std::string(page_id));
     if (it == h->pool.end()) return h->fail_cstr(FOVEA_KV_ERR_NOT_FOUND, "unknown page_id");
@@ -4663,20 +4750,57 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_save_ckvp(fovea_kv_t *h,
     auto it = h->pool.find(std::string(page_id));
     if (it == h->pool.end()) return h->fail_cstr(FOVEA_KV_ERR_NOT_FOUND, "unknown page_id");
     const PoolPage &p = it->second;
+    if (h->swa_window && !h->sink_toks.empty())
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "CKVP0001 cannot store sink-conditioned SWA pages");
     if (h->arch.is_hybrid) return save_warm(*h, p, path);
 
     llama_memory_t mem = llama_get_memory(h->ctx);
     const llama_pos src_min = llama_memory_seq_pos_min(mem, p.seq_id);
     if (src_min < 0) return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "pool slot empty");
 
-    const size_t sz = llama_state_seq_get_size(h->ctx, p.seq_id);
-    if (sz == 0u) return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "llama_state_seq_get_size returned 0");
-    std::vector<uint8_t> kv_state(sz);
-    const size_t wrote = llama_state_seq_get_data(h->ctx, kv_state.data(), kv_state.size(), p.seq_id);
-    if (wrote == 0u) return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "llama_state_seq_get_data returned 0");
-    kv_state.resize(wrote);
-
+    std::vector<uint8_t> kv_state;
     std::string err;
+    if (!p.canonical_image.empty()) {
+        if (!write_ckvp_bytes(p.canonical_image.data(), p.canonical_image.size(), p.n_tokens,
+                              h->n_layer, h->n_embd, h->model_fingerprint, p.content_sha256,
+                              p.wsig, path, err)) return h->fail(FOVEA_KV_ERR_IO, err);
+        return FOVEA_KV_OK;
+    }
+    if (!p.has_shifted && src_min == 0) {
+        if (!read_page_image(h->ctx, p.seq_id, kv_state))
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "incomplete page snapshot");
+    } else {
+        // A legacy snapshot may have arrived already displaced. Normalize an independent
+        // copy, since seq_cp aliases cells shared with the active stream.
+        fovea_kv_handle::Scratch scratch{mem, h->staging_seq};
+        TapContext saved = h->tap;
+        struct RestoreReadouts {
+            TapContext &live, &saved;
+            ~RestoreReadouts() {
+                saved.pending_k_shift_cancel.swap(live.pending_k_shift_cancel);
+                std::swap(live, saved);
+            }
+        } restore{h->tap, saved};
+        const llama_token dummy = 0;
+        auto flush = [&](llama_pos pos) {
+            return h->decode_chunked(&dummy, 1, pos, scratch.id, false, false,
+                                     false, false, false, false, 0, nullptr, nullptr, nullptr, err);
+        };
+        if (!flush(0)) return h->fail(FOVEA_KV_ERR_INTERNAL, err);
+        llama_memory_seq_rm(mem, scratch.id, -1, -1);
+        if (!read_page_image(h->ctx, p.seq_id, kv_state))
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "incomplete page snapshot");
+        if (src_min != 0) {
+            if (llama_state_seq_set_data(h->ctx, kv_state.data(), kv_state.size(), scratch.id) != kv_state.size())
+                return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "cannot clone displaced page");
+            llama_memory_seq_add(mem, scratch.id, -1, -1, -src_min);
+            if (!flush(static_cast<llama_pos>(p.n_tokens)))
+                return h->fail(FOVEA_KV_ERR_INTERNAL, err);
+            if (!llama_memory_seq_rm(mem, scratch.id, p.n_tokens, -1) ||
+                llama_memory_seq_pos_min(mem, scratch.id) != 0 || !read_page_image(h->ctx, scratch.id, kv_state))
+                return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "cannot save page at position zero");
+        }
+    }
     if (!write_ckvp_bytes(kv_state.data(), kv_state.size(), p.n_tokens,
                           h->n_layer, h->n_embd, h->model_fingerprint, p.content_sha256,
                           p.wsig, std::string(path), err)) {
@@ -4719,6 +4843,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
         }
         return h->backend_status(st);
     }
+    if (h->swa_window && !h->sink_toks.empty())
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "CKVP0001 requires empty SWA sinks");
     if (h->arch.is_hybrid) return load_warm(*h, page_id, path, out_meta);
     uint32_t n_tokens = 0u;
     uint8_t content_sha[32] = {0};
@@ -4730,6 +4856,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
         return h->fail(FOVEA_KV_ERR_CORRUPT, err);
     }
 
+    if (h->enable_taps && std::all_of(wsig.begin(), wsig.end(), [](float x) { return x == 0; }))
+        return h->fail_cstr(FOVEA_KV_ERR_CORRUPT, "snapshot has no signature");
     if (h->exceeds_window(uint64_t(n_tokens) + 1))
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "page exceeds sliding window");
     const std::string pid(page_id);
@@ -4793,6 +4921,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     PoolPage staged{};
     staged.page_id = pid;
     staged.n_tokens = n_tokens;
+    staged.has_shifted = loaded_min != 0;
     std::memcpy(staged.content_sha256, content_sha, 32u);
     staged.wsig = std::move(wsig);
     staged.phys_cells = std::move(phys_cells);
@@ -5350,7 +5479,12 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
 
     std::vector<llama_token> forced_toks;
     if (cfg->force_text && cfg->force_text[0] != '\0') {
-        forced_toks = tokenize_text(h->vocab, std::string(cfg->force_text), false);
+        const std::string forced(cfg->force_text);
+        if (!is_valid_utf8(forced))
+            return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid UTF-8 in force_text");
+        forced_toks = tokenize_text(h->vocab, forced, false);
+        if (forced_toks.empty())
+            return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "force_text produced no tokens");
     }
 
     std::vector<std::string> hud_labels, page_labels;
@@ -5395,8 +5529,44 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
         return false;
     };
 
+    struct GenerateTransaction {
+        fovea_kv_handle &h;
+        uint32_t pos = h.cur_logical_pos, active = h.cur_kv_active;
+        size_t tokens = h.stream_toks.size(), cells = h.stream_phys_cells.size();
+        decltype(h.cached_logits) logits = h.cached_logits;
+        decltype(h.tap.last_gaze) gaze = h.tap.last_gaze;
+        std::vector<float> wsig = h.tap.last_wsig_vec, sem = h.tap.last_sem_vec, final = h.tap.last_final_vec;
+        bool cached = h.cached_logits_valid, w = h.tap.last_wsig_seen;
+        bool s = h.tap.last_sem_seen, f = h.tap.last_final_seen;
+        bool committed = false;
+        ~GenerateTransaction() noexcept {
+            if (committed) return;
+            if (!h.arch.is_hybrid) {
+                llama_memory_seq_rm(llama_get_memory(h.ctx), h.active_seq, pos, -1);
+                h.tap.prune_k_shift_cancel_ge(pos);
+            }
+            h.stream_toks.resize(tokens);
+            h.stream_phys_cells.resize(cells);
+            h.cur_logical_pos = pos;
+            h.cur_kv_active = active;
+            h.cached_logits.swap(logits);
+            h.cached_logits_valid = cached;
+            std::swap(h.tap.last_gaze, gaze);
+            h.tap.last_wsig_vec.swap(wsig);
+            h.tap.last_sem_vec.swap(sem);
+            h.tap.last_final_vec.swap(final);
+            h.tap.last_wsig_seen = w;
+            h.tap.last_sem_seen = s;
+            h.tap.last_final_seen = f;
+        }
+    } transaction{*h};
+    fovea_kv_handle::StreamStep token_step(*h);
     std::string err;
     for (uint32_t step = 0u; step < limit; ++step) {
+#ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
+        if (step == 1 && fault_env_enabled("FOVEA_KV_FAULT_GENERATE_SECOND_STEP"))
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "injected second-step decode error");
+#endif
         if (h->band2_ring_cap > 0u && h->stream_toks.size() >= h->band2_ring_cap) {
             reason = FOVEA_KV_STOP_RING_LIMIT;
             break;
@@ -5432,13 +5602,11 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
 
         const uint32_t next_active = h->cur_kv_active + 1u;
         std::vector<uint32_t> step_cell;
-        fovea_kv_handle::StreamStep token_step(*h);
         if (!h->decode_chunked(&next_tok, 1u, static_cast<llama_pos>(h->cur_logical_pos), token_step.seq,
                                true, do_gaze, do_wsig, false, do_eplh, false, next_active,
                                &hud_cells, &page_cells, h->enable_taps ? &step_cell : nullptr, err)) {
             return h->fail(FOVEA_KV_ERR_INTERNAL, err);
         }
-        token_step.commit();
         h->stream_toks.push_back(next_tok);
         if (step_cell.size() == 1u) h->stream_phys_cells.push_back(step_cell[0]);
         h->cur_kv_active = next_active;
@@ -5586,6 +5754,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_stream_generate(fovea_kv_t *h,
 
     tmp.elapsed_ms = now_ms() - t0;
     *out = tmp;
+    token_step.commit();
+    transaction.committed = true;
     tmp_guard.release();
     return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)

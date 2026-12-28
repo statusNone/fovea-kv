@@ -278,18 +278,28 @@ typedef struct fovea_kv_backend_v1 {
     /* Isolated readout, preserving live stream and mounts. */
     fovea_kv_status_t (*wsig)(void *ctx, const int32_t *ids, size_t n, uint32_t layer,
                               bool early_abort, uint32_t k, float *out, size_t width);
+    /* Serialize the supplied immutable page without changing mounts, logits or stream state. */
     fovea_kv_status_t (*save_ckvp)(void *ctx, const void *page, const char *path);
     fovea_kv_status_t (*load_ckvp)(void *ctx, const char *path, void **page, fovea_kv_page_meta_t *meta);
 } fovea_kv_backend_v1_t;
 
 FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backend_v1_t *vtable,
     void *ctx, const fovea_kv_config_t *cfg, fovea_kv_t **out);
+/* Apply profile layers on a fresh callback handle. A negative one retains its default. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_backend_layers(fovea_kv_t *h, int32_t gaze, int32_t wsig);
+/* Select the prompt and signature depth before creating pages or starting a stream.
+ * Configure the adapter page encoder with the same depth. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_backend_loops(fovea_kv_t *h, uint32_t k);
 FOVEA_KV_API const char *fovea_kv_backend_name(const fovea_kv_t *h);
 FOVEA_KV_API uint64_t fovea_kv_backend_caps(const fovea_kv_t *h);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_set_beta(fovea_kv_t *h, const char *page_id, float beta);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_page_gaze(fovea_kv_t *h, const char *page_id, uint32_t layer, float *mass);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_page_bytes(fovea_kv_t *h, const char *id, size_t *out);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_forward_tokens(fovea_kv_t *h, const int32_t *ids, size_t n, uint32_t k);
+/* Isolated first greedy continuation residual at the configured signature layer.
+ * Includes Band 0, excludes mounted pages, and preserves active stream state. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_query_wsig(fovea_kv_t *h, const int32_t *ids,
+                                                    size_t n, float *out, size_t width);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *ids, size_t n,
     uint32_t layer, bool early_abort, uint32_t k, float *out, size_t width);
 

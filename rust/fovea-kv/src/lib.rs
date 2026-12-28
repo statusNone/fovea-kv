@@ -305,12 +305,16 @@ pub mod sys {
             id: *const c_char,
             out: *mut usize,
         ) -> c_int;
+        pub fn fovea_kv_set_backend_layers(h: *mut fovea_kv_handle, gaze: i32, wsig: i32) -> c_int;
+        pub fn fovea_kv_set_backend_loops(h: *mut fovea_kv_handle, k: u32) -> c_int;
         pub fn fovea_kv_forward_tokens(
             h: *mut fovea_kv_handle,
             ids: *const i32,
             n: usize,
             k: u32,
         ) -> c_int;
+        pub fn fovea_kv_query_wsig(h: *mut fovea_kv_handle, ids: *const i32, n: usize,
+                                   out: *mut f32, width: usize) -> c_int;
         pub fn fovea_kv_read_wsig(
             h: *mut fovea_kv_handle,
             ids: *const i32,
@@ -862,10 +866,23 @@ impl FoveaKv {
         })?;
         Ok(bytes)
     }
+    pub fn set_backend_layers(&mut self, gaze: i32, wsig: i32) -> Result<(), FoveaKvError> {
+        self.check(unsafe { sys::fovea_kv_set_backend_layers(self.handle, gaze, wsig) })
+    }
+    pub fn set_backend_loops(&mut self, k: u32) -> Result<(), FoveaKvError> {
+        self.check(unsafe { sys::fovea_kv_set_backend_loops(self.handle, k) })
+    }
     pub fn forward_tokens(&mut self, ids: &[i32], k: u32) -> Result<(), BackendError> {
         self.check_backend(unsafe {
             sys::fovea_kv_forward_tokens(self.handle, ids.as_ptr(), ids.len(), k)
         })
+    }
+    pub fn query_wsig(&mut self, ids: &[i32]) -> Result<Vec<f32>, FoveaKvError> {
+        let mut out = vec![0.0; self.model_info()?.n_embd as usize];
+        self.check(unsafe {
+            sys::fovea_kv_query_wsig(self.handle, ids.as_ptr(), ids.len(), out.as_mut_ptr(), out.len())
+        })?;
+        Ok(out)
     }
     pub fn read_wsig(
         &mut self,

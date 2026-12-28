@@ -22,6 +22,7 @@ typedef struct {
   void *lib;
   Engine *engine;
   int running;
+  int loops;
   Engine *(*load)(const char *, Device);
   void (*free_engine)(Engine *);
   const char *(*error)(void);
@@ -52,6 +53,8 @@ static void destroy(void *ctx) {
   free(a);
 }
 static const char *last_error(void *ctx) { return ((Adapter *)ctx)->error(); }
+/* The bare-metal v1 ABI exposes no architecture descriptor. This example
+ * targets the Dory 2.0 4B weights, vocabulary and global attention layout. */
 static Status describe(void *ctx, fovea_kv_model_info_t *m,
                        fovea_kv_arch_info_t *arch) {
   (void)ctx;
@@ -110,7 +113,7 @@ static Status detokenize(void *ctx, const int32_t *ids, size_t n, char *text,
 static Status encode(void *ctx, const int32_t *ids, size_t n, size_t prefix,
                      void **page) {
   Adapter *a = ctx;
-  *page = a->encode(a->engine, ids, n, prefix, 1);
+  *page = a->encode(a->engine, ids, n, prefix, a->loops);
   return *page ? FOVEA_KV_OK : FOVEA_KV_ERR_INTERNAL;
 }
 static void release(void *ctx, void *page) { ((Adapter *)ctx)->release(page); }
@@ -153,9 +156,10 @@ static Status forward(void *ctx, const int32_t *ids, size_t n, uint32_t k,
     return FOVEA_KV_ERR_INVALID_ARG;
   Options opt = {(int32_t)k, LAST_LOOP, -1, hidden ? UINT64_C(1) << layer : 0,
                  1};
-  a->running = 1;
-  return checked(a->forward(a->engine, ids, n, &opt,
-                            hidden ? copy_hidden : NULL, hidden, out, width));
+  Status st = checked(a->forward(a->engine, ids, n, &opt,
+                                 hidden ? copy_hidden : NULL, hidden, out, width));
+  if (st == FOVEA_KV_OK) a->running = 1;
+  return st;
 }
 static Status sample(void *ctx, const float *logits, size_t width,
                      int32_t *token) {
@@ -212,14 +216,15 @@ static Status wsig(void *ctx, const int32_t *ids, size_t n, uint32_t layer,
     out[i] /= (float)c.visits;
   return FOVEA_KV_OK;
 }
-int dory_adapter_open(const char *library, const char *gguf,
+int dory_adapter_open_loops(const char *library, const char *gguf, int loops,
                       fovea_kv_backend_v1_t *table, void **ctx) {
-  if (!library || !gguf || !ctx || !table)
+  if (!library || !gguf || !ctx || !table || loops < 1 || loops > 4)
     return -1;
   *ctx = NULL;
   Adapter *a = calloc(1, sizeof(*a));
   if (!a)
     return -1;
+  a->loops = loops;
   a->lib = dlopen(library, RTLD_NOW | RTLD_LOCAL);
   if (!a->lib)
     goto fail;
@@ -281,4 +286,9 @@ int dory_adapter_open(const char *library, const char *gguf,
 fail:
   destroy(a);
   return -1;
+}
+
+int dory_adapter_open(const char *library, const char *gguf,
+                      fovea_kv_backend_v1_t *table, void **ctx) {
+  return dory_adapter_open_loops(library, gguf, 1, table, ctx);
 }

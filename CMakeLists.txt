@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 2.3.0 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.3.1 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)
@@ -202,6 +202,10 @@ if(BUILD_TESTING)
             "-I${LLAMA_INCLUDE_DIR}" "-I${GGML_INCLUDE_DIR}")
         set_tests_properties(hybrid PROPERTIES ENVIRONMENT
             "CUDA_VISIBLE_DEVICES=;CXX=${CMAKE_CXX_COMPILER}")
+    endif()
+    if(FOVEA_KV_BUILD_FAULT_TEST AND EXISTS "$ENV{FOVEA_KV_TEST_MODEL}")
+        add_test(NAME rollback COMMAND fovea_kv_rollback_test --model "$ENV{FOVEA_KV_TEST_MODEL}")
+        set_tests_properties(rollback PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
     endif()
     add_executable(fovea_profile_test tests/profile_test.cpp)
     target_compile_options(fovea_profile_test PRIVATE ${FOVEA_COMMON_FLAGS})

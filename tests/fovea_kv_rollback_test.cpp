@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -137,6 +138,7 @@ static void clear_all_faults() {
     unsetenv("FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0");
     unsetenv("FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT");
     unsetenv("FOVEA_KV_FAULT_GEN_RESULT_OOM");
+    unsetenv("FOVEA_KV_FAULT_GENERATE_SECOND_STEP");
     unsetenv("FOVEA_KV_FAULT_SUSTAINED_OOM_REMOUNT");
     unsetenv("FOVEA_KV_FAULT_REFRESH_FAIL");
     unsetenv("FOVEA_KV_FAULT_FORCE_SERIALIZED_BACKUP");
@@ -443,10 +445,10 @@ static ScenarioResult run_replace_plus_victim_active_stream(const std::string &m
     return sr;
 }
 
-static ScenarioResult run_gen_result_oom_scenario(const std::string &model_path) {
+static ScenarioResult generation_rollback(const std::string &model_path, bool mid_call) {
     ScenarioResult sr;
-    sr.name = "S5_gen_result_raii_oom_no_leak";
-    sr.expected_rc = static_cast<int>(FOVEA_KV_ERR_OOM);
+    sr.name = mid_call ? "generate_second_step_restores_stream" : "S5_gen_result_raii_oom_no_leak";
+    sr.expected_rc = mid_call ? FOVEA_KV_ERR_INTERNAL : FOVEA_KV_ERR_OOM;
     clear_all_faults();
     reset_telemetry();
 
@@ -469,13 +471,13 @@ static ScenarioResult run_gen_result_oom_scenario(const std::string &model_path)
 
     fovea_kv_gen_cfg_t gc{};
     fovea_kv_gen_cfg_default(&gc);
-    gc.force_text = "yes";
-    gc.max_tokens = 1u;
+    gc.force_text = "yes yes";
+    gc.max_tokens = 2u;
     gc.capture_gaze = true;
     gc.capture_wsig = true;
 
     fovea_kv_gen_result_t r{};
-    setenv("FOVEA_KV_FAULT_GEN_RESULT_OOM", "1", 1);
+    setenv(mid_call ? "FOVEA_KV_FAULT_GENERATE_SECOND_STEP" : "FOVEA_KV_FAULT_GEN_RESULT_OOM", "1", 1);
     const fovea_kv_status_t rc = fovea_kv_stream_generate(h, &gc, &r);
     clear_all_faults();
     sr.fault_rc = static_cast<int>(rc);
@@ -486,7 +488,7 @@ static ScenarioResult run_gen_result_oom_scenario(const std::string &model_path)
 
     fovea_kv_gen_result_t r2{};
     const fovea_kv_status_t rc2 = fovea_kv_stream_generate(h, &gc, &r2);
-    const bool follow_ok = (rc2 == FOVEA_KV_OK && r2.text != nullptr && r2.n_tokens == 1u &&
+    const bool follow_ok = (rc2 == FOVEA_KV_OK && r2.text != nullptr && r2.n_tokens == 2u &&
                             r2.n_page_gaze == 1u && r2.query_wsig != nullptr);
     fovea_kv_gen_result_free(&r2);
 
@@ -509,22 +511,20 @@ static ScenarioResult run_gen_result_oom_scenario(const std::string &model_path)
     bool logits_ok = false;
     if (ctrl && ctrl_vocab == vocab) {
         fovea_kv_page_meta_t cm{};
-        fovea_kv_gen_result_t cr1{}, cr2{};
+        fovea_kv_gen_result_t cr1{};
         size_t cn = 0u;
         if (fovea_kv_pool_encode_page(ctrl, "a", "cat", &cm) == FOVEA_KV_OK &&
             fovea_kv_pool_set_state(ctrl, "a", FOVEA_KV_PAGE_SHARP, 0) == FOVEA_KV_OK &&
             fovea_kv_stream_begin(ctrl, "yes", nullptr) == FOVEA_KV_OK &&
             fovea_kv_stream_generate(ctrl, &gc, &cr1) == FOVEA_KV_OK &&
-            fovea_kv_stream_generate(ctrl, &gc, &cr2) == FOVEA_KV_OK &&
             fovea_kv_get_logits(ctrl, ctrl_logits.data(), vocab, &cn) == FOVEA_KV_OK && cn == vocab && got_ok) {
             logits_ok = compare_logits_exact(ctrl_logits, got_logits, sr.max_abs_logit_diff, sr.nonfinite);
         }
         fovea_kv_gen_result_free(&cr1);
-        fovea_kv_gen_result_free(&cr2);
         fovea_kv_close(ctrl);
     }
 
-    sr.pass = (rc == FOVEA_KV_ERR_OOM) && unpublished && follow_ok && st_ok && logits_ok;
+    sr.pass = (static_cast<int>(rc) == sr.expected_rc) && unpublished && follow_ok && st_ok && logits_ok;
     sr.detail = sr.pass ? "ok" : "gen_result RAII OOM, stats, or measured logit parity invariant failed";
     return sr;
 }
@@ -1393,6 +1393,37 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
 
 } /* anonymous namespace */
 
+static ScenarioResult shadow_hollow_gap(const std::string &model, bool rollback) {
+    ScenarioResult result;
+    result.name = rollback ? "hollow_gap_shadow_rollback" : "hollow_gap_shadow_commit";
+    std::vector<float> control;
+    for (int trial = 0; trial < 2; ++trial) {
+        uint32_t vocab = 0;
+        auto *h = open_pool_handle(model, 16, 2, vocab, result.detail);
+        if (!h) return result;
+        auto cleanup = std::unique_ptr<fovea_kv_t, decltype(&fovea_kv_close)>(h, fovea_kv_close);
+        fovea_kv_stats_t stats{};
+        if (fovea_kv_pool_encode_page(h, "page", "cat", nullptr) ||
+            fovea_kv_pool_set_state(h, "page", FOVEA_KV_PAGE_BOKEH, 32) ||
+            fovea_kv_stream_begin(h, "yes", nullptr) || fovea_kv_pool_stats(h, &stats) ||
+            stats.band2_tokens != 1) return result;
+        if (trial) {
+            if (rollback) setenv("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE", "1", 1);
+            auto status = fovea_kv_pool_set_state(h, "page", FOVEA_KV_PAGE_BOKEH, 32);
+            unsetenv("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE");
+            if ((status != FOVEA_KV_OK) != rollback) return result;
+        }
+        std::vector<float> logits(vocab);
+        size_t n = 0;
+        if (fovea_kv_stream_append(h, " ok", nullptr, nullptr) ||
+            fovea_kv_get_logits(h, logits.data(), vocab, &n) || n != vocab) return result;
+        if (!trial) control.swap(logits);
+        else result.pass = compare_logits_exact(control, logits, result.max_abs_logit_diff, result.nonfinite);
+    }
+    result.detail = result.pass ? "ok" : "continuation logits diverged";
+    return result;
+}
+
 int main(int argc, char **argv) {
     std::string model_path;
     std::string out_path;
@@ -1429,7 +1460,10 @@ int main(int argc, char **argv) {
     results.push_back(run_two_victim_fault_scenario(
         model_path, "S3_two_victim_oom_after_remount", "FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT", FOVEA_KV_ERR_OOM));
     results.push_back(run_replace_plus_victim_active_stream(model_path));
-    results.push_back(run_gen_result_oom_scenario(model_path));
+    results.push_back(generation_rollback(model_path, false));
+    results.push_back(generation_rollback(model_path, true));
+    results.push_back(shadow_hollow_gap(model_path, false));
+    results.push_back(shadow_hollow_gap(model_path, true));
     results.push_back(run_sustained_oom_active_stream_rollback(model_path, ctrl_append_logits));
     results.push_back(run_refresh_last_logits_failure(model_path, ctrl_append_logits));
     results.push_back(run_ring_evict_and_hud_planning_scenario(model_path, ctrl_ring_append_logits));

@@ -287,8 +287,11 @@ def _bind_lib(lib_path: Path) -> ctypes.CDLL:
     lib.fovea_kv_backend_name.restype = ctypes.c_char_p
     lib.fovea_kv_pool_set_beta.argtypes = [handle, ctypes.c_char_p, ctypes.c_float]
     lib.fovea_kv_pool_page_bytes.argtypes = [handle, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.fovea_kv_set_backend_layers.argtypes = [handle, ctypes.c_int32, ctypes.c_int32]
+    lib.fovea_kv_set_backend_loops.argtypes = [handle, ctypes.c_uint32]
     lib.fovea_kv_forward_tokens.argtypes = [handle, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32]
     lib.fovea_kv_page_gaze.argtypes = [handle, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+    lib.fovea_kv_query_wsig.argtypes = [handle, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
     lib.fovea_kv_read_wsig.argtypes = [handle, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
     lib.fovea_kv_abi_version.argtypes = []
     lib.fovea_kv_abi_version.restype = ctypes.c_uint32
@@ -556,6 +559,12 @@ class FoveaKVDirect:
         self._check(self._lib.fovea_kv_pool_page_bytes(self._h, _cstr_bytes(page_id), ctypes.byref(size)))
         return size.value
 
+    def set_backend_layers(self, gaze: int, wsig: int) -> None:
+        self._check(self._lib.fovea_kv_set_backend_layers(self._h, gaze, wsig))
+
+    def set_backend_loops(self, k: int) -> None:
+        self._check(self._lib.fovea_kv_set_backend_loops(self._h, k))
+
     def forward_tokens(self, ids: Sequence[int], k: int = 1) -> None:
         buf = (ctypes.c_int32 * len(ids))(*ids)
         self._check(self._lib.fovea_kv_forward_tokens(self._h, buf, len(ids), k))
@@ -564,6 +573,12 @@ class FoveaKVDirect:
         mass = ctypes.c_float()
         self._check(self._lib.fovea_kv_page_gaze(self._h, _cstr_bytes(page_id), layer, ctypes.byref(mass)))
         return mass.value
+
+    def query_wsig(self, ids: Sequence[int]) -> List[float]:
+        buf = (ctypes.c_int32 * len(ids))(*ids)
+        out = (ctypes.c_float * self.model_info()["n_embd"])()
+        self._check(self._lib.fovea_kv_query_wsig(self._h, buf, len(ids), out, len(out)))
+        return list(out)
 
     def read_wsig(self, ids: Sequence[int], layer: int, early_abort: bool = False, k: int = 1) -> List[float]:
         buf = (ctypes.c_int32 * len(ids))(*ids)
@@ -846,6 +861,8 @@ class FoveaKVDirect:
                 "query_wsig": wsig,
                 "query_wsig_dim": int(res.query_wsig_dim),
                 "eplh": {
+                    "top1_prob": float(res.eplh.top1_prob),
+                    "top2_margin": float(res.eplh.top2_margin),
                     "valid": bool(res.eplh.valid),
                     "p_gap": float(res.eplh.p_gap),
                     "p_lock": float(res.eplh.p_lock),
@@ -924,6 +941,7 @@ class FoveaKVDaemon:
         gaze_layer: int = -1,
         wsig_layer: int = -1,
         auto_evict_lru: bool = False,
+        profile: Optional[str | Path] = None,
         daemon_path: str | Path = DEFAULT_DAEMON_PATH,
     ) -> None:
         cmd = [
@@ -940,6 +958,8 @@ class FoveaKVDaemon:
             "--gaze-layer", str(int(gaze_layer)),
             "--wsig-layer", str(int(wsig_layer)),
         ]
+        if profile is not None:
+            cmd.extend(["--profile", str(profile)])
         if eplh_path:
             cmd.extend(["--eplh", str(eplh_path)])
         if auto_evict_lru:
@@ -1029,6 +1049,21 @@ class FoveaKVDaemon:
             self.close()
         except Exception:
             pass
+
+    def load_profile(self, path: str | Path, strict_hash: bool = True) -> int:
+        return int(self._rpc({"cmd": "load_profile", "path": str(path), "strict_hash": strict_hash})["bokeh_delta"])
+
+    def arch_info(self) -> Dict[str, Any]:
+        return self._rpc({"cmd": "arch_info"})
+
+    def swa_info(self) -> int:
+        return int(self._rpc({"cmd": "swa_info"})["window"])
+
+    def pool_get_page_meta(self, page_id: str) -> Dict[str, Any]:
+        return self._rpc({"cmd": "pool_get_page_meta", "page_id": _check_no_nul(page_id, "page_id")})
+
+    def get_logits(self) -> List[float]:
+        return self._rpc({"cmd": "get_logits"})["logits"]
 
     def model_info(self) -> Dict[str, Any]:
         return self._rpc({"cmd": "model_info"})

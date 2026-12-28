@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.3.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.3.0"></a>
+  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.3.1-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.3.1"></a>
   <img src="https://img.shields.io/badge/ABI-C%2B%2B20%20%2F%20C11%20v1-818CF8?style=flat-square&labelColor=0F172A" alt="C++20 / C11 ABI v1">
   <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
   <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
@@ -11,7 +11,7 @@
   <a href="https://github.com/statusNone/anamnesis-v2"><img src="https://img.shields.io/badge/companion-anamnesis--v2-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis-v2"></a>
 </p>
 
-# fovea-kv v2.3.0
+# fovea-kv v2.3.1
 
 [Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis-v2#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
 
@@ -31,7 +31,7 @@ See the [contributor guide](AGENTS.md) for ABI invariants and verification comma
 - **Band 1** encodes pages on separate sequences. A mount shares their KV cells with the live sequence. A gap consumes position range but adds no KV cells. Slot and token budgets bound the pool.
 - **Band 2** holds the live stream. Evicting old tokens leaves both the prefix and mounted pages intact.
 
-The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA continues to read and write `CKVP0001`. On hybrid models the same pool calls read and write `CKVP0002`.
+The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA continues to read and write `CKVP0001`. On the first relocation of a position-zero page, the driver retains its original KV image in host memory until eviction. This costs one serialized page per relocated page and preserves exact snapshot logits across lossy FP16 rotary shifts. On hybrid models the same pool calls read and write `CKVP0002`.
 
 Set the same Band-0 sink text on the destination handle, load the page with `fovea_kv_pool_load_ckvp`, and mount it SHARP. At its canonical position immediately after the sinks, the page reuses its global KV image with zero page forward passes. Retained token IDs support re-encoding at another position. Saving a relocated page canonicalizes it in a scratch sequence. After changing sinks, encode the page again before saving. Hybrid snapshots require base-model sinks. Isolated encode remains a full-attention operation.
 
@@ -82,9 +82,11 @@ Three quarters of each hybrid’s layers are recurrent and cannot attend directl
 - **Optical isolation.** An application-level authority gate framed flagged pages as data and applied BOKEH +1024. Live injection successes fell from **10/48 to 2/48** on Qwen3-4B and **3/48 to 0/48** on Qwen3.5-4B. Both retained **56/56** benign answers. Permanent-admission decisions were dry runs. The gate also quarantined 31/32 and 32/32 legitimate imperatives, respectively.
 - **Temporal supersession.** On 24 revision chains, promoting the current revision to SHARP improved latest-value answers over a flat SHARP mount from **18/24 to 24/24** on Qwen3-4B, **12/24 to 23/24** on Qwen3.5-4B and **10/24 to 24/24** on Dory. Older pages moved to BOKEH where supported or offstage on NoPE.
 
+The zero-fork integration compiles against public `llama.h`. Its `cb_eval` callback depends on internal ggml tensor names and execution order, including `inp_pos`, `cache_k_l*` and `kq_soft_max-*`. Flash Attention is disabled to expose attention weights. Mounted page tokens occupy KV cells within `n_ctx` and consume attention FLOPs at decode. Mounting avoids re-stuffing the page into the Band-2 query.
+
 ## Sliding-window and global attention
 
-For Gemma 2 and Muse Glimmer, Band 1 keeps the keys and values from every attention layer. Page encoding uses the current sink prefix and retains only the page rows. The global-layer mask identifies eligible gaze layers. Signature calibration can use residuals from either layer type. Pure recurrent models, sliding-only layouts and unknown window patterns fail closed.
+For Gemma 2 and Muse Glimmer, Band 1 keeps the keys and values from every attention layer. Changing the sink text invalidates the SWA page pool. SWA `CKVP0001` save and load require empty sinks. The standalone isolated encoder supports full-attention models only. Page encoding uses the current sink prefix and retains only the page rows. The global-layer mask identifies eligible gaze layers. Signature calibration can use residuals from either layer type. Pure recurrent models, sliding-only layouts and unknown window patterns fail closed.
 
 Call `fovea_kv_swa_info(h, &window)` in C or `swa_info()` in Python and Rust to read the model window. A zero value means ordinary context limits apply. On SWA, the driver conservatively keeps the entire logical layout, including sinks, pages, gaps, HUD and stream, **strictly below the window**. This reserves the next position used by the upstream allocator when deciding whether to reuse a cell. Mount, append and generation reject oversized requests with `FOVEA_KV_ERR_INVALID_ARG`. Generation checks the requested token budget before decoding.
 

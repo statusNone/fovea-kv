@@ -58,6 +58,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backe
             b->model.resolved_wsig_layer >= b->model.n_layer)
             return backend_open_fail("invalid backend readout layer");
         b->logits.resize(b->model.vocab_size);
+        if (cfg->enable_taps && v->wsig) b->last_hidden.resize(b->model.n_embd);
         h->arch = b->arch;
         h->backend = std::move(b);
         h->backend->owns = true;
@@ -68,6 +69,31 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backe
     } catch (...) {
         return backend_open_fail("backend initialization failed", FOVEA_KV_ERR_INTERNAL);
     }
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_backend_layers(fovea_kv_t *h, int32_t gaze, int32_t wsig) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!h->backend) return FOVEA_KV_ERR_UNSUPPORTED;
+    auto &b = *h->backend;
+    auto valid = [&](int32_t layer) {
+        return layer == -1 || (layer >= 0 && uint32_t(layer) < b.model.n_layer);
+    };
+    if (!valid(gaze) || !valid(wsig) || !b.history.empty() || !b.pages.empty())
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "set valid layers before encoding or streaming");
+    if (gaze >= 0) b.model.resolved_gaze_layer = uint32_t(gaze);
+    if (wsig >= 0) b.model.resolved_wsig_layer = uint32_t(wsig);
+    return FOVEA_KV_OK;
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_backend_loops(fovea_kv_t *h, uint32_t k) {
+    if (!h || !k || k > INT32_MAX) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!h->backend || (k != 1 && !h->backend->has(FOVEA_KV_CAP_ELASTIC_LOOPS)))
+        return FOVEA_KV_ERR_UNSUPPORTED;
+    auto &b = *h->backend;
+    if (!b.history.empty() || !b.pages.empty())
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "set loop depth before encoding or streaming");
+    b.loop_depth = k;
+    return FOVEA_KV_OK;
 }
 
 FOVEA_KV_API const char *fovea_kv_backend_name(const fovea_kv_t *h) {
@@ -126,6 +152,84 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_page_gaze(fovea_kv_t *h, const char *id,
     return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)
 }
+FOVEA_KV_API fovea_kv_status_t fovea_kv_query_wsig(fovea_kv_t *h, const int32_t *ids,
+                                                   size_t n, float *out, size_t width) {
+    if (!h || !ids || !n || !out) return FOVEA_KV_ERR_INVALID_ARG;
+    FOVEA_C_TRY
+    const auto *b = h->backend.get();
+    const auto vocab = b ? b->model.vocab_size : h->vocab_size;
+    const auto dim = b ? b->model.n_embd : h->n_embd;
+    const auto context = b ? b->cfg.n_ctx : h->n_ctx;
+    const auto prefix = b ? b->sinks.size() : h->sink_toks.size();
+    if (width < dim || n >= context || prefix + n + 1 > context)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid query readout dimensions");
+    for (size_t i = 0; i < n; ++i)
+        if (ids[i] < 0 || uint32_t(ids[i]) >= vocab)
+            return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid query token");
+    if (b) {
+        auto &driver = *h->backend;
+        if (!b->cfg.enable_taps || !b->api.wsig) return FOVEA_KV_ERR_UNSUPPORTED;
+        std::vector<float> logits(vocab);
+        const auto layer = int32_t(b->model.resolved_wsig_layer);
+        auto forward = [&](const int32_t *tokens, size_t count, float *hidden) {
+            return b->api.forward(b->ctx, tokens, count, b->loop_depth, logits.data(), vocab,
+                                  hidden ? layer : -1, hidden, hidden ? dim : 0);
+        };
+        auto st = b->api.reset(b->ctx);
+        if (st == FOVEA_KV_OK) st = b->api.clear(b->ctx);
+        if (st == FOVEA_KV_OK && prefix) st = forward(b->sinks.data(), prefix, nullptr);
+        if (st == FOVEA_KV_OK) st = forward(ids, n, out);
+        int32_t token = -1;
+        if (st == FOVEA_KV_OK) st = b->api.sample(b->ctx, logits.data(), vocab, &token);
+        if (st == FOVEA_KV_OK && token != -1) {
+            if (token < 0 || uint32_t(token) >= vocab) st = FOVEA_KV_ERR_CORRUPT;
+            else st = forward(&token, 1, out);
+        }
+        if (!driver.restore()) {
+            driver.valid_logits = false;
+            return h->backend_status(FOVEA_KV_ERR_INTERNAL);
+        }
+        if (st != FOVEA_KV_OK) return h->backend_status(st);
+    } else {
+        if (!h->enable_taps) return FOVEA_KV_ERR_UNSUPPORTED;
+        const auto span = prefix + n + 1;
+        if (h->exceeds_window(span) || h->total_phys_used_cells() + span > context)
+            return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "insufficient space for query readout");
+        auto mem = llama_get_memory(h->ctx);
+        fovea_kv_handle::Scratch stage{mem, h->staging_seq};
+        llama_memory_seq_rm(mem, stage.id, -1, -1);
+        struct RestoreSignature {
+            TapContext &tap;
+            bool seen = tap.last_wsig_seen;
+            std::vector<float> saved = tap.last_wsig_vec;
+            ~RestoreSignature() {
+                tap.last_wsig_seen = seen;
+                tap.last_wsig_vec.swap(saved);
+            }
+        } restore{h->tap};
+        std::string err;
+        auto decode = [&](const llama_token *tokens, size_t count, llama_pos pos, bool capture) {
+            return h->decode_chunked(tokens, count, pos, stage.id, capture, false, capture, false,
+                                     false, false, 0, nullptr, nullptr, nullptr, err);
+        };
+        if ((prefix && !decode(h->sink_toks.data(), prefix, 0, false)) ||
+            !decode(ids, n, prefix, true)) return h->fail(FOVEA_KV_ERR_INTERNAL, err);
+        llama_token token = -1;
+        std::mt19937_64 rng(0);
+        if (!sample_next_token(llama_get_logits_ith(h->ctx, -1), vocab, 0, 1, rng, token, err))
+            return h->fail(FOVEA_KV_ERR_NONFINITE, err);
+        if (!llama_vocab_is_eog(h->vocab, token) && !decode(&token, 1, prefix + n, true))
+            return h->fail(FOVEA_KV_ERR_INTERNAL, err);
+        if (!h->tap.last_wsig_seen || h->tap.last_wsig_vec.size() != dim)
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, "missing query signature");
+        std::copy(h->tap.last_wsig_vec.begin(), h->tap.last_wsig_vec.end(), out);
+    }
+    if (!std::all_of(out, out + dim, [](float x) { return std::isfinite(x); }))
+        return h->fail_cstr(FOVEA_KV_ERR_NONFINITE, "non-finite query signature");
+    return FOVEA_KV_OK;
+    FOVEA_C_CATCH_HANDLE(h)
+}
+
 FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *ids, size_t n,
                                                   uint32_t layer, bool early_abort, uint32_t k,
                                                   float *out, size_t width) {
@@ -133,6 +237,44 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *
         return FOVEA_KV_ERR_INVALID_ARG;
     if (!ids || !n || !out || !k)
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid tap inputs");
+    if (!h->backend) {
+        if (!h->enable_taps || k != 1 || early_abort)
+            return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "unsupported native tap mode");
+        if (layer >= h->n_layer || n > h->n_ctx || width < h->n_embd)
+            return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid tap dimensions");
+        for (size_t i = 0; i < n; ++i)
+            if (ids[i] < 0 || uint32_t(ids[i]) >= h->vocab_size)
+                return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid token");
+        if (h->exceeds_window(n) || h->total_phys_used_cells() + n > h->n_ctx)
+            return h->fail_cstr(FOVEA_KV_ERR_CTX_FULL, "insufficient space for isolated readout");
+        FOVEA_C_TRY
+        auto mem = llama_get_memory(h->ctx);
+        fovea_kv_handle::Scratch stage{mem, h->staging_seq};
+        llama_memory_seq_rm(mem, stage.id, -1, -1);
+        struct RestoreTap {
+            fovea_kv_handle &h;
+            uint32_t layer = h.tap.wsig_layer;
+            bool seen = h.tap.last_wsig_seen;
+            std::vector<float> saved = h.tap.last_wsig_vec;
+            ~RestoreTap() {
+                h.tap.wsig_layer = layer;
+                h.tap.last_wsig_seen = seen;
+                h.tap.last_wsig_vec.swap(saved);
+            }
+        } restore{*h};
+        h->tap.wsig_layer = layer;
+        std::string err;
+        if (!h->decode_chunked(ids, n, 0, stage.id, true, false, true, false, false, false,
+                               n, nullptr, nullptr, nullptr, err))
+            return h->fail(FOVEA_KV_ERR_INTERNAL, err);
+        auto &sig = h->tap.last_wsig_vec;
+        if (sig.size() != h->n_embd ||
+            !std::all_of(sig.begin(), sig.end(), [](float x) { return std::isfinite(x); }))
+            return h->fail_cstr(FOVEA_KV_ERR_NONFINITE, "invalid native signature");
+        std::copy(sig.begin(), sig.end(), out);
+        return FOVEA_KV_OK;
+        FOVEA_C_CATCH_HANDLE(h)
+    }
     if (!h->backend || !h->backend->api.wsig)
         return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "no direct W_sig tap");
     auto &b = *h->backend;

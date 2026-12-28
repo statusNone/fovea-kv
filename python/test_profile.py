@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fovea_kv import Calibration, DEFAULT_LIB_PATH, FoveaKVDirect, FoveaKVError, PageMode, load_profile
+from fovea_kv import Calibration, DEFAULT_LIB_PATH, FoveaKVDaemon, FoveaKVDirect, FoveaKVError, PageMode, load_profile
 
 PROFILE = Path(__file__).resolve().parents[1] / "tests" / "synthetic.fovea.json"
 
@@ -49,6 +49,15 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(kv.bokeh_delta, obj["recommended_bokeh_delta"])
                 queries = ["What color is assigned to box B? Answer:", "Which color belongs to box B? Answer:"]
                 lengths = [len(kv.tokenize(query)) for query in queries]
+            with FoveaKVDaemon(model, profile=path, n_ctx=512, threads=4) as daemon:
+                self.assertEqual(daemon.model_info()["resolved_wsig_layer"], obj["peak_wsig_layer"])
+                self.assertEqual(daemon.load_profile(path), obj["recommended_bokeh_delta"])
+                self.assertEqual(daemon.arch_info()["global_attn_layers"], list(range(obj["n_layer"])))
+                self.assertEqual(daemon.swa_info(), 0)
+                meta = daemon.pool_encode_page("test", "red")
+                self.assertEqual(meta["n_tokens"], daemon.pool_get_page_meta("test")["n_tokens"])
+                daemon.stream_begin("hello")
+                self.assertEqual(len(daemon.get_logits()), daemon.model_info()["vocab_size"])
             self.check_peak_contrast(model, obj, queries, lengths)
 
     def check_peak_contrast(self, model, obj, queries, lengths):
