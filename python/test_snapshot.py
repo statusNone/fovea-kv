@@ -86,6 +86,14 @@ class SnapshotTests(unittest.TestCase):
                     kv.pool_load_ckvp("entry", path)
 
     @unittest.skipUnless(SWA, "set FOVEA_KV_TEST_SWA")
+    def test_isolated_encoder_rejects_sliding_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "page.ckvp"
+            with self.assertRaisesRegex(FoveaKVError, "requires full attention"):
+                FoveaKVDirect.encode_ckvp_isolated(SWA, "test", dest)
+            self.assertFalse(dest.exists())
+
+    @unittest.skipUnless(SWA, "set FOVEA_KV_TEST_SWA")
     def test_sliding_window_sink_change_retires_pages(self):
         with tempfile.TemporaryDirectory() as folder, FoveaKVDirect(SWA, n_ctx=512) as kv:
             path = Path(folder) / "entry.ckvp"

@@ -2935,6 +2935,9 @@ struct fovea_kv_handle {
         stream_phys_cells.swap(snap.saved_stream_phys_cells);
         if (snap.use_shadow_seq)
             tap.discard_sequence(snap.shadow_seq);
+        else if (snap.seq0_mutated)
+            // Serialized cells are restored without deferred position shifts.
+            tap.discard_sequence(active_seq);
         else
             tap.pending_k_shift_cancel.swap(snap.saved_k_shift_cancel);
         cached_logits.swap(snap.saved_logits);
@@ -4973,11 +4976,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
         return FOVEA_KV_ERR_IO;
     }
 
-    char architecture[128]{};
-    llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
-    const int window = llama_model_n_swa(model);
-    if (llama_model_is_hybrid(model) || llama_model_is_recurrent(model) ||
-        (window && std::strcmp(architecture, "gemma2") && std::strcmp(architecture, "muse-glimmer"))) {
+    if (llama_model_is_hybrid(model) || llama_model_is_recurrent(model) || llama_model_n_swa(model) != 0) {
         llama_model_free(model);
         write_err_buf_cstr(err_buf, err_cap, "CKVP0001 requires full attention");
         return FOVEA_KV_ERR_INVALID_ARG;
@@ -4997,9 +4996,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
         return FOVEA_KV_ERR_INVALID_ARG;
     }
     const std::vector<llama_token> toks = tokenize_text(vocab, txt, false);
-    if (toks.empty() || (window && toks.size() + 1 >= size_t(window))) {
+    if (toks.empty()) {
         llama_model_free(model);
-        write_err_buf_cstr(err_buf, err_cap, "empty page or page exceeds the sliding window");
+        write_err_buf_cstr(err_buf, err_cap, "empty page");
         return FOVEA_KV_ERR_INVALID_ARG;
     }
 
@@ -5024,7 +5023,6 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_p
     cp.n_batch = ubatch;
     cp.n_ubatch = ubatch;
     cp.n_seq_max = 2u;
-    cp.swa_full = window != 0;
     cp.n_outputs_max = ubatch;
     cp.kv_unified = true;
     cp.type_k = GGML_TYPE_F16;

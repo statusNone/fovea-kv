@@ -136,6 +136,7 @@ static int count_open_nvidia_fds() {
 static void clear_all_faults() {
     unsetenv("FOVEA_KV_FAULT_POOL_OOM_PHASE2");
     unsetenv("FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0");
+    unsetenv("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE");
     unsetenv("FOVEA_KV_FAULT_POOL_OOM_AFTER_REMOUNT");
     unsetenv("FOVEA_KV_FAULT_GEN_RESULT_OOM");
     unsetenv("FOVEA_KV_FAULT_GENERATE_SECOND_STEP");
@@ -1393,9 +1394,10 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
 
 } /* anonymous namespace */
 
-static ScenarioResult shadow_hollow_gap(const std::string &model, bool rollback) {
+static ScenarioResult hollow_gap(const std::string &model, bool rollback, bool serialized = false) {
     ScenarioResult result;
     result.name = rollback ? "hollow_gap_shadow_rollback" : "hollow_gap_shadow_commit";
+    if (serialized) result.name = "hollow_gap_serialized_rollback";
     std::vector<float> control;
     for (int trial = 0; trial < 2; ++trial) {
         uint32_t vocab = 0;
@@ -1408,10 +1410,17 @@ static ScenarioResult shadow_hollow_gap(const std::string &model, bool rollback)
             fovea_kv_stream_begin(h, "yes", nullptr) || fovea_kv_pool_stats(h, &stats) ||
             stats.band2_tokens != 1) return result;
         if (trial) {
-            if (rollback) setenv("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE", "1", 1);
+            const char *fault = serialized ? "FOVEA_KV_FAULT_REMOUNT_AFTER_SEQ0" : "FOVEA_KV_FAULT_AFTER_SHADOW_DECODE";
+            reset_telemetry();
+            if (serialized) setenv("FOVEA_KV_FAULT_FORCE_SERIALIZED_BACKUP", "1", 1);
+            if (rollback) setenv(fault, "1", 1);
             auto status = fovea_kv_pool_set_state(h, "page", FOVEA_KV_PAGE_BOKEH, 32);
-            unsetenv("FOVEA_KV_FAULT_AFTER_SHADOW_DECODE");
-            if ((status != FOVEA_KV_OK) != rollback) return result;
+            clear_all_faults();
+            result.serialized_backup_used = g_fovea_fault_telemetry.serialized_backup_used;
+            if (serialized && !result.serialized_backup_used) return result;
+            result.fault_rc = status;
+            result.expected_rc = rollback ? FOVEA_KV_ERR_CTX_FULL : FOVEA_KV_OK;
+            if (result.fault_rc != result.expected_rc) return result;
         }
         std::vector<float> logits(vocab);
         size_t n = 0;
@@ -1462,8 +1471,9 @@ int main(int argc, char **argv) {
     results.push_back(run_replace_plus_victim_active_stream(model_path));
     results.push_back(generation_rollback(model_path, false));
     results.push_back(generation_rollback(model_path, true));
-    results.push_back(shadow_hollow_gap(model_path, false));
-    results.push_back(shadow_hollow_gap(model_path, true));
+    results.push_back(hollow_gap(model_path, false));
+    results.push_back(hollow_gap(model_path, true));
+    results.push_back(hollow_gap(model_path, true, true));
     results.push_back(run_sustained_oom_active_stream_rollback(model_path, ctrl_append_logits));
     results.push_back(run_refresh_last_logits_failure(model_path, ctrl_append_logits));
     results.push_back(run_ring_evict_and_hud_planning_scenario(model_path, ctrl_ring_append_logits));
