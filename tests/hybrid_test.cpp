@@ -20,11 +20,17 @@ std::vector<std::vector<uint8_t>> test_live_sequence_images(fovea_kv_t *);
 #include <vector>
 
 int main(int argc, char **argv) try {
-    const bool gpu_state = argc == 3 && std::string(argv[2]) == "--gpu-state";
-    if (argc != 2 && !gpu_state) return 2;
+    bool gpu_state = false, enable_taps = true;
+    if (argc < 2) return 2;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string(argv[i]) == "--no-taps") enable_taps = false;
+        else if (std::string(argv[i]) == "--gpu-state") gpu_state = true;
+        else return 2;
+    }
     fovea_kv_config_t cfg{};
     fovea_kv_config_default(&cfg);
     cfg.model_path = argv[1];
+    cfg.enable_taps = enable_taps;
     cfg.n_ctx = 2048;
     cfg.band1_max_slots = 2;
     cfg.n_ubatch = 16;
@@ -85,8 +91,8 @@ int main(int argc, char **argv) try {
     unsetenv("FOVEA_TEST_NO_FORWARD");
 #ifdef FOVEA_KV_ENABLE_FAULT_INJECTION
     require(sweep.state_verified, "warm mount changed post-sink recurrent state");
-    if (gpu_state) {
-        std::puts("GPU warm recurrent state matched the sink snapshot byte for byte");
+    if (gpu_state || !enable_taps) {
+        std::puts("Warm recurrent state matched the sink snapshot byte for byte");
         return 0;
     }
 #endif

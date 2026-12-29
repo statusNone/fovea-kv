@@ -1,6 +1,6 @@
 """Exercise a calibrated interleaved-cache model through the release C ABI."""
+import argparse
 import json
-import sys
 import tempfile
 from pathlib import Path
 
@@ -21,12 +21,12 @@ def rejects(operation):
     raise RuntimeError("unsafe operation succeeded")
 
 
-def run(model, profile):
+def run(model, profile, ngl=0, taps=True):
     with FoveaKVDirect(model, profile=profile, strict_hash=True, n_ctx=4608,
-                       band2_ring_cap=0, band1_max_slots=4, threads=4) as h:
+                       band2_ring_cap=0, band1_max_slots=4, threads=4, ngl=ngl, enable_taps=taps) as h:
         window = h.swa_info()
         require(window == 4096, "wrong Gemma window")
-        require(h.model_info()["open_nvidia_fds"] == 0, "CPU isolation")
+        require(bool(h.model_info()["open_nvidia_fds"]) == bool(ngl), "device isolation")
         arch = h.arch_info()
         require(arch["global_attn_layers"] == list(range(1, 26, 2)), "global mask")
         require(arch["kv_bytes_per_token"] == 106496, "full-layer payload")
@@ -79,7 +79,8 @@ def run(model, profile):
         data.update(bokeh_supported=False, bokeh_mode="nope_paginate",
                     bokeh_delta=0, recommended_bokeh_delta=0, bokeh_sweep=[])
         candidate.write_text(json.dumps(data))
-        with FoveaKVDirect(model, profile=candidate, strict_hash=True, threads=4) as sharp:
+        with FoveaKVDirect(model, profile=candidate, strict_hash=True, threads=4,
+                           ngl=ngl, enable_taps=taps) as sharp:
             require(not sharp.arch_info()["rope_bokeh_supported"], "fallback optics")
             sharp.pool_encode_page("page", "Red.")
             rejects(lambda: sharp.pool_set_state("page", PageMode.BOKEH, 16))
@@ -89,4 +90,10 @@ def run(model, profile):
 
 
 if __name__ == "__main__":
-    run(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    parser.add_argument("profile")
+    parser.add_argument("--ngl", type=int, default=0)
+    parser.add_argument("--no-taps", action="store_true")
+    args = parser.parse_args()
+    run(args.model, args.profile, args.ngl, not args.no_taps)

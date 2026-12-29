@@ -552,6 +552,9 @@ static std::string token_piece(const llama_vocab *vocab, llama_token tok) {
     return std::string(buf, static_cast<size_t>(n));
 }
 
+// Existing non-flash files distinguish whether the page carries a signature.
+enum class SnapshotMode : uint32_t { Untapped = 0, Tapped = 1, Fused = 2 };
+
 /* Content-bound model identity fingerprint (architecture + RoPE/metadata + tokenizer + file digest). */
 static bool compute_model_content_fingerprint(
     const char *model_path,
@@ -564,7 +567,7 @@ static bool compute_model_content_fingerprint(
     uint32_t vocab_size,
     uint32_t wsig_layer,
     uint8_t out[32],
-    std::string &err, char *raw_sha = nullptr, uint8_t *binary_sha = nullptr, bool taps = true
+    std::string &err, char *raw_sha = nullptr, uint8_t *binary_sha = nullptr, SnapshotMode mode = SnapshotMode::Tapped
 ) {
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) { err = "EVP_MD_CTX_new failed"; return false; }
@@ -588,7 +591,8 @@ static bool compute_model_content_fingerprint(
                                   std::to_string(vocab_size) + ":" +
                                   std::to_string(wsig_layer);
     feed_str(shape_tag);
-    if (!taps) feed_str("disabled-signature-tap");
+    if (mode == SnapshotMode::Untapped) feed_str("disabled-signature-tap");
+    if (mode == SnapshotMode::Fused) feed_str("fused-flash-disabled-signature-tap");
 
     /* 2. RoPE configuration & all GGUF model metadata key/value strings */
     const int32_t rope_type = static_cast<int32_t>(llama_model_rope_type(model));
@@ -1062,6 +1066,8 @@ struct TapContext {
     uint32_t sem_layer = 0u;
     uint32_t final_layer = 0u;
 
+    bool probing_flash = false;
+    bool saw_fused_attention = false;
     bool capture_gaze = false;
     bool capture_wsig_last = false;
     bool capture_wsig_mean = false;
@@ -1365,6 +1371,10 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
     auto *st = static_cast<TapContext *>(user_data);
     if (!st || !t) return false;
     try {
+        if (st->probing_flash && t->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (!ask) st->saw_fused_attention = true;
+            return true;
+        }
         if (ask) {
             /* 1. Exact hollow-gap RoPE bridge: set inp_pos[0] = start_pos right before RoPE
              *    (handles both CPU "inp_pos" and ggml_backend_sched copies like "CUDA0#inp_pos#0"). */
@@ -1768,6 +1778,7 @@ static bool parse_ckvp_bytes(
     uint32_t expected_n_embd,
     uint32_t n_ctx,
     const uint8_t expected_model_fp[32],
+    const uint8_t *compatible_tapped_fp,
     uint32_t &out_n_tokens,
     uint8_t out_content_sha[32],
     std::vector<float> &out_wsig,
@@ -1794,8 +1805,9 @@ static bool parse_ckvp_bytes(
         err = "CKVP0001 metadata/architecture mismatch";
         return false;
     }
-    if (std::memcmp(raw.data() + 40, expected_model_fp, 32) != 0) {
-        err = "CKVP0001 model content fingerprint mismatch";
+    if (std::memcmp(raw.data() + 40, expected_model_fp, 32) != 0 &&
+        (!compatible_tapped_fp || std::memcmp(raw.data() + 40, compatible_tapped_fp, 32) != 0)) {
+        err = "CKVP0001 model or Flash Attention layout fingerprint mismatch";
         return false;
     }
     if (wsig_dim > (SIZE_MAX - CKVP_FIXED_META_BYTES) / sizeof(float)) {
@@ -1946,7 +1958,9 @@ struct fovea_kv_handle {
     uint32_t model_load_count = 0u;
     bool memory_can_shift = false;
     char digest[FOVEA_KV_SHA256_HEX_LEN]{};
+    SnapshotMode snapshot_mode = SnapshotMode::Tapped;
     uint8_t model_fingerprint[32] = {0};
+    uint8_t compatible_tapped_fingerprint[32] = {0};
     uint8_t model_sha[32]{};
 
 
@@ -4013,21 +4027,6 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
         return FOVEA_KV_ERR_INVALID_ARG;
     }
 
-    std::string fp_err;
-    if (!compute_model_content_fingerprint(cfg->model_path, h->model, h->vocab,
-                                           h->n_layer, h->n_embd, h->n_head, h->n_head_kv,
-                                           h->vocab_size, h->resolved_wsig_layer,
-                                           h->model_fingerprint, fp_err, h->digest,
-                                           h->model_sha, h->enable_taps)) {
-        write_err_buf_cstr(err_buf, err_cap, fp_err.c_str());
-        delete h;
-        return FOVEA_KV_ERR_IO;
-    }
-    if (h->swa_window) {
-        h->swa_delta = swa_profile_delta(h->digest, h->resolved_gaze_layer, h->resolved_wsig_layer);
-        h->arch.rope_bokeh_supported = !h->arch.is_nope && h->swa_delta > 0 &&
-                                       uint32_t(h->swa_delta + 1) < h->swa_window;
-    }
     h->tap.init(h->n_layer, h->n_head, h->n_embd, h->resolved_gaze_layer, h->resolved_wsig_layer);
 
     if (cfg->eplh_path && cfg->eplh_path[0] != '\0') {
@@ -4054,7 +4053,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
     cp.no_perf = true;
     cp.n_threads = h->threads;
     cp.n_threads_batch = h->threads;
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.flash_attn_type = h->enable_taps ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
     /* Always attach fovea_eval_cb so exact hollow-gap BOKEH bridging works identically
      * whether read-only telemetry taps (enable_taps) are ON or OFF! Read-only taps
      * remain strictly gated by h->enable_taps (0.000000 drift when OFF). */
@@ -4066,6 +4065,59 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_open(const fovea_kv_config_t *cfg,
         write_err_buf_cstr(err_buf, err_cap, "llama_init_from_model failed");
         delete h;
         return FOVEA_KV_ERR_INTERNAL;
+    }
+    if (!h->enable_taps) {
+        // AUTO can disable the operator after allocating an untransposed V cache.
+        // Probe the real context before publishing any state or installing adapters.
+        h->tap.probing_flash = true;
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> probe(
+            llama_batch_ext_init(h->ctx), llama_batch_ext_free);
+        const llama_pos zero = 0;
+        const int row = probe ? llama_batch_ext_add_token(probe.get(), 0, 0) : -1;
+        if (row < 0 || !llama_batch_ext_set_pos(probe.get(), row, &zero) ||
+            !llama_batch_ext_set_output_logits(probe.get(), row, true) ||
+            llama_process(h->ctx, LLAMA_PROCESS_TYPE_DECODE, probe.get()) != 0) {
+            probe.reset();
+            write_err_buf_cstr(err_buf, err_cap, "cannot execute Flash Attention capability probe");
+            delete h;
+            return FOVEA_KV_ERR_INTERNAL;
+        }
+        llama_synchronize(h->ctx);
+        probe.reset();
+        h->tap.probing_flash = false;
+        if (h->tap.saw_fused_attention) {
+            h->snapshot_mode = SnapshotMode::Fused;
+            llama_memory_clear(llama_get_memory(h->ctx), true);
+        } else {
+            h->snapshot_mode = SnapshotMode::Untapped;
+            llama_free(h->ctx);
+            h->ctx = nullptr;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            h->ctx = llama_init_from_model(h->model, cp);
+            if (!h->ctx) {
+                write_err_buf_cstr(err_buf, err_cap, "cannot initialize non-flash fallback context");
+                delete h;
+                return FOVEA_KV_ERR_INTERNAL;
+            }
+        }
+    }
+    std::string fp_err;
+    auto fingerprint = [&](SnapshotMode mode, uint8_t *out_fp) {
+        return compute_model_content_fingerprint(cfg->model_path, h->model, h->vocab,
+            h->n_layer, h->n_embd, h->n_head, h->n_head_kv, h->vocab_size, h->resolved_wsig_layer,
+            out_fp, fp_err, h->digest, h->model_sha, mode);
+    };
+    if (!fingerprint(h->snapshot_mode, h->model_fingerprint) ||
+        (h->snapshot_mode == SnapshotMode::Untapped &&
+         !fingerprint(SnapshotMode::Tapped, h->compatible_tapped_fingerprint))) {
+        write_err_buf_cstr(err_buf, err_cap, fp_err.c_str());
+        delete h;
+        return FOVEA_KV_ERR_IO;
+    }
+    if (h->swa_window) {
+        h->swa_delta = swa_profile_delta(h->digest, h->resolved_gaze_layer, h->resolved_wsig_layer);
+        h->arch.rope_bokeh_supported = !h->arch.is_nope && h->swa_delta > 0 &&
+                                       uint32_t(h->swa_delta + 1) < h->swa_window;
     }
     h->memory_can_shift = llama_memory_can_shift(llama_get_memory(h->ctx));
     const auto rope = llama_model_rope_type(h->model);
@@ -4211,8 +4263,13 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_sinks_text(fovea_kv_t *h,
     } retired{*h, {}};
     if (h->swa_window && toks != h->sink_toks)
         retired.pages.swap(h->pool);
+    // Conditioned pages share the resident base-model prefix. Re-encoding it
+    // can permute physical rows and change the order of attention reductions.
+    const bool reuse_sink = (h->arch.is_hybrid || h->swa_window) && h->band0_resident &&
+                           !h->sink_uses_adapter && h->active_lora_slot < 0 &&
+                           h->sink_toks == toks;
     h->sink_toks = toks;
-    h->band0_resident = false;
+    h->band0_resident = reuse_sink;
     std::string err;
     if (!h->remount_seq0(h->stream_active, err, &snap)) {
         return h->fail(FOVEA_KV_ERR_INTERNAL, err);
@@ -4388,7 +4445,11 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
         // Interleaved attention pages are independently conditioned on the
         // base-model sink prefix. Only the suffix enters the pinned pool.
         const auto prefix = h->swa_window ? h->sink_toks.size() : 0;
-        if (prefix) {
+        // Share the original base-model cells. A duplicate prefix can place
+        // the next query in the hole between its sink and page rows.
+        if (prefix && h->band0_resident && !h->sink_uses_adapter) {
+            llama_memory_seq_cp(mem, h->active_seq, h->staging_seq, 0, prefix);
+        } else if (prefix) {
             ok = h->decode_chunked(h->sink_toks.data(), prefix, 0, h->staging_seq,
                                    false, false, false, false, false, false, 0,
                                    nullptr, nullptr, nullptr, err);
@@ -4576,7 +4637,7 @@ std::array<uint8_t, 64> warm_layout(const fovea_kv_handle &h) {
     const uint32_t fields[] = {h.arch.is_hybrid, h.arch.is_nope, uint32_t(h.memory_can_shift),
         uint32_t(h.swa_window != 0), h.swa_window, h.arch.n_global_attn_layers, h.n_layer, h.n_embd,
         GGML_TYPE_F16, GGML_TYPE_F16, uint32_t(h.tap.loop_size != 0), h.tap.loop_start,
-        h.tap.loop_size, h.tap.loops, LLAMA_STATE_SEQ_VERSION, uint32_t(h.enable_taps)};
+        h.tap.loop_size, h.tap.loops, LLAMA_STATE_SEQ_VERSION, uint32_t(h.snapshot_mode)};
     std::array<uint8_t, sizeof(fields)> layout{};
     for (size_t i = 0; i < std::size(fields); ++i) put_u32_le(layout.data() + 4*i, fields[i]);
     return layout;
@@ -4662,9 +4723,13 @@ fovea_kv_status_t load_warm(fovea_kv_handle &h, const char *pid, const char *pat
     if (!sha256_buf(p, end, digest) || std::memcmp(p+end, digest, 32))
         return h.fail_cstr(FOVEA_KV_ERR_CORRUPT, "snapshot checksum mismatch");
     auto layout = warm_layout(h);
+    // A non-flash untapped reader may reuse the signature-bearing legacy layout.
+    if (h.snapshot_mode == SnapshotMode::Untapped &&
+        get_u32_le(p+112+layout.size()-4) == uint32_t(SnapshotMode::Tapped))
+        put_u32_le(layout.data()+layout.size()-4, uint32_t(SnapshotMode::Tapped));
     if (std::memcmp(p+16, h.model_sha, 32) || std::memcmp(p+112, layout.data(), layout.size()) ||
         get_u32_le(p+188) != h.resolved_wsig_layer || get_u32_le(p+192) != h.n_embd)
-        return h.fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "incompatible model or cache layout");
+        return h.fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "incompatible model or Flash Attention cache layout");
     if (h.sink_uses_adapter) return h.fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "snapshot requires base-model sinks");
     const auto base = get_u32_le(p+180);
     if (!sink_digest(h.sink_toks, digest)) return h.fail_cstr(FOVEA_KV_ERR_INTERNAL, "sink digest failed");
@@ -4700,7 +4765,7 @@ fovea_kv_status_t load_warm(fovea_kv_handle &h, const char *pid, const char *pat
     const size_t size = end - start;
     const auto empty = h.recurrent(stage.id);
     if (llama_state_seq_set_data_ext(h.ctx, p, size, stage.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size)
-        return h.fail_cstr(FOVEA_KV_ERR_CORRUPT, "incomplete hybrid sequence restore");
+        return h.fail_cstr(FOVEA_KV_ERR_CORRUPT, "incomplete hybrid restore: incompatible native KV layout or corrupt sequence");
     if (llama_state_seq_get_size_ext(h.ctx, stage.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size)
         return h.fail_cstr(FOVEA_KV_ERR_CORRUPT, "restored sequence size mismatch");
     if (h.recurrent(stage.id) != empty)
@@ -4855,6 +4920,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     std::vector<uint8_t> kv_bytes;
     std::string err;
     if (!parse_ckvp_bytes(std::string(path), h->n_layer, h->n_embd, h->n_ctx, h->model_fingerprint,
+                          h->snapshot_mode == SnapshotMode::Untapped ? h->compatible_tapped_fingerprint : nullptr,
                           n_tokens, content_sha, wsig, kv_bytes, err)) {
         return h->fail(FOVEA_KV_ERR_CORRUPT, err);
     }
@@ -4882,7 +4948,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
     } load_stage_guard{mem, h->staging_seq, true};
 
     if (llama_state_seq_set_data(h->ctx, kv_bytes.data(), kv_bytes.size(), h->staging_seq) == 0u) {
-        return h->fail_cstr(FOVEA_KV_ERR_CORRUPT, "llama_state_seq_set_data failed for CKVP0001");
+        return h->fail_cstr(FOVEA_KV_ERR_CORRUPT, "CKVP0001 restore failed: incompatible native KV layout or corrupt sequence");
     }
 
     /* Unconditional KV token-span verification (regardless of enable_taps!) */

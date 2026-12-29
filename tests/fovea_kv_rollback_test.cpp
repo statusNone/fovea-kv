@@ -205,6 +205,8 @@ struct ScenarioResult {
     std::string detail;
 };
 
+static bool enable_taps = true;
+
 static fovea_kv_t *open_pool_handle(const std::string &model_path,
                                     uint32_t pool_cap,
                                     uint32_t max_slots,
@@ -220,7 +222,7 @@ static fovea_kv_t *open_pool_handle(const std::string &model_path,
     cfg.ngl = 0;
     cfg.threads = 4;
     cfg.auto_evict_lru = true;
-    cfg.enable_taps = true;
+    cfg.enable_taps = enable_taps;
 
     fovea_kv_t *h = nullptr;
     char ebuf[512] = {0};
@@ -490,7 +492,7 @@ static ScenarioResult generation_rollback(const std::string &model_path, bool mi
     fovea_kv_gen_result_t r2{};
     const fovea_kv_status_t rc2 = fovea_kv_stream_generate(h, &gc, &r2);
     const bool follow_ok = (rc2 == FOVEA_KV_OK && r2.text != nullptr && r2.n_tokens == 2u &&
-                            r2.n_page_gaze == 1u && r2.query_wsig != nullptr);
+                            r2.n_page_gaze == unsigned(enable_taps) && (r2.query_wsig != nullptr) == enable_taps);
     fovea_kv_gen_result_free(&r2);
 
     std::vector<float> got_logits(vocab, 0.0f);
@@ -694,6 +696,7 @@ static ScenarioResult run_refresh_last_logits_failure(const std::string &model_p
     const fovea_kv_status_t rc_ld = fovea_kv_pool_load_ckvp(h, "c_ckvp", ckvp_path.c_str(), &mc);
     clear_all_faults();
     ::unlink(ckvp_path.c_str());
+    sr.expected_rc = enable_taps ? FOVEA_KV_ERR_INTERNAL : FOVEA_KV_OK;
     sr.fault_rc = static_cast<int>(rc_ld);
 
     std::vector<float> post_ld_logits(vocab, 0.0f);
@@ -731,10 +734,10 @@ static ScenarioResult run_refresh_last_logits_failure(const std::string &model_p
 
     const bool state_ok =
         (rc_enc == FOVEA_KV_ERR_INTERNAL) &&
-        (rc_ld == FOVEA_KV_ERR_INTERNAL) &&
+        (rc_ld == sr.expected_rc) &&
         (rcc1 == FOVEA_KV_ERR_NOT_FOUND) &&
-        (rcc2 == FOVEA_KV_ERR_NOT_FOUND) &&
-        (rcst == FOVEA_KV_OK && st.slots_used == 2u && st.evictions_total == 0u &&
+        (rcc2 == (enable_taps ? FOVEA_KV_ERR_NOT_FOUND : FOVEA_KV_OK)) &&
+        (rcst == FOVEA_KV_OK && st.slots_used == (enable_taps ? 2u : 3u) && st.evictions_total == 0u &&
          st.band1_mounted_tokens == 2u && st.kv_active == 3u && st.logical_pos == 3u);
 
     sr.pass = state_ok && enc_logits_ok && ld_logits_ok && app_ok;
@@ -853,8 +856,8 @@ static ScenarioResult run_ring_evict_and_hud_planning_scenario(const std::string
         hud_preserve_ok =
             (rc_hud_rej == FOVEA_KV_ERR_CTX_FULL) &&
             (rc_gen == FOVEA_KV_OK) &&
-            (gr.n_hud_gaze == 2u) &&
-            (gr.hud_gaze[0].raw_mass > 0.0 && gr.hud_gaze[1].raw_mass > 0.0);
+            (enable_taps ? (gr.n_hud_gaze == 2u) &&
+            (gr.hud_gaze[0].raw_mass > 0.0 && gr.hud_gaze[1].raw_mass > 0.0) : gr.n_hud_gaze == 0);
         fovea_kv_gen_result_free(&gr);
     }
 
@@ -983,7 +986,7 @@ static ScenarioResult run_serialized_backup_and_restore_scenario(const std::stri
     fovea_kv_gen_result_t gr{};
     bool gaze_ok = false;
     if (fovea_kv_stream_generate(h, &gc, &gr) == FOVEA_KV_OK) {
-        gaze_ok = (gr.n_page_gaze == 2u && gr.page_gaze[0].raw_mass > 0.0 && gr.page_gaze[1].raw_mass > 0.0);
+        gaze_ok = enable_taps ? (gr.n_page_gaze == 2u && gr.page_gaze[0].raw_mass > 0.0 && gr.page_gaze[1].raw_mass > 0.0) : gr.n_page_gaze == 0;
         fovea_kv_gen_result_free(&gr);
     }
 
@@ -1015,7 +1018,7 @@ static ScenarioResult run_append_capacity_and_midchunk_scenario(const std::strin
         cfg.ngl = 0;
         cfg.threads = 4;
         cfg.auto_evict_lru = false;
-        cfg.enable_taps = true;
+        cfg.enable_taps = enable_taps;
         char ebuf[512] = {0};
         if (fovea_kv_open(&cfg, out_h, ebuf, sizeof(ebuf)) != FOVEA_KV_OK || !(*out_h)) return false;
         fovea_kv_model_info_t mi{};
@@ -1144,7 +1147,7 @@ static ScenarioResult run_begin_peak_and_restore_fail_closed_scenario(const std:
         cfg.ngl = 0;
         cfg.threads = 4;
         cfg.auto_evict_lru = false;
-        cfg.enable_taps = true;
+        cfg.enable_taps = enable_taps;
         char ebuf[512] = {0};
         if (fovea_kv_open(&cfg, out_h, ebuf, sizeof(ebuf)) != FOVEA_KV_OK || !(*out_h)) return false;
         fovea_kv_model_info_t mi{};
@@ -1266,7 +1269,7 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
         cfg.ngl = 0;
         cfg.threads = 4;
         cfg.auto_evict_lru = false;
-        cfg.enable_taps = true;
+        cfg.enable_taps = enable_taps;
         char ebuf[512] = {0};
         if (fovea_kv_open(&cfg, out_h, ebuf, sizeof(ebuf)) != FOVEA_KV_OK || !(*out_h)) return false;
         fovea_kv_model_info_t mi{};
@@ -1326,7 +1329,7 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
 
     const bool part_a_gaze_ok =
         part_a_setup &&
-        std::fabs(g_seq.gaze_mass_sum - 1.0) <= 1e-4 &&
+        std::fabs(g_seq.gaze_mass_sum - double(enable_taps)) <= 1e-4 &&
         std::fabs(g_seq.gaze_pad_mass) <= 1e-6 &&
         g_seq.n_tokens == g_fresh.n_tokens &&
         g_seq.text != nullptr && g_fresh.text != nullptr &&
@@ -1354,7 +1357,7 @@ static ScenarioResult run_empty_pool_shadow_sinks_and_populated_sinks_scenario(c
         fovea_kv_set_sinks_text(h_seq, sink3, &n3) == FOVEA_KV_OK && n3 > 0u &&
         fovea_kv_stream_begin(h_seq, prompt, &kva_pop) == FOVEA_KV_OK &&
         fovea_kv_stream_generate(h_seq, &gcfg, &g_pop) == FOVEA_KV_OK &&
-        std::fabs(g_pop.gaze_mass_sum - 1.0) <= 1e-4 &&
+        std::fabs(g_pop.gaze_mass_sum - double(enable_taps)) <= 1e-4 &&
         std::fabs(g_pop.gaze_pad_mass) <= 1e-6 &&
         fovea_kv_pool_stats(h_seq, &st_pop_before) == FOVEA_KV_OK && st_pop_before.slots_used == 1u &&
         fovea_kv_get_logits(h_seq, lg_pop_before.data(), vocab, &got) == FOVEA_KV_OK && got == vocab) {
@@ -1438,7 +1441,9 @@ int main(int argc, char **argv) {
     std::string out_path;
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
-        if (arg == "--model" && i + 1 < argc) {
+        if (arg == "--no-taps") {
+            enable_taps = false;
+        } else if (arg == "--model" && i + 1 < argc) {
             model_path = argv[++i];
         } else if (arg == "--out" && i + 1 < argc) {
             out_path = argv[++i];

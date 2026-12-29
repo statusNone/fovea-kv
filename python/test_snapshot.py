@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from fovea_kv import FoveaKVDirect, FoveaKVError, load_profile
+from fovea_kv import FoveaKVDirect, FoveaKVError, FoveaKVStatus, load_profile
 
 MODEL = os.environ.get("FOVEA_KV_TEST_MODEL")
 SWA = os.environ.get("FOVEA_KV_TEST_SWA")
@@ -76,14 +76,62 @@ class SnapshotTests(unittest.TestCase):
 
     @unittest.skipUnless(MODEL, "set FOVEA_KV_TEST_MODEL")
     def test_tap_mode_binds_snapshot(self):
+        self.check_snapshot_modes(MODEL, hybrid=False)
+
+    @unittest.skipUnless(os.environ.get("FOVEA_KV_TEST_HYBRID"), "requires hybrid GGUF")
+    def test_hybrid_tap_mode_binds_snapshot(self):
+        self.check_snapshot_modes(os.environ["FOVEA_KV_TEST_HYBRID"], hybrid=True)
+
+    @unittest.skipUnless(SWA, "requires sliding-window GGUF")
+    def test_swa_tap_mode_binds_snapshot(self):
+        self.check_snapshot_modes(SWA, hybrid=False, swa=True)
+
+    def check_snapshot_modes(self, model, hybrid, swa=False):
+        def engine(mode):
+            return FoveaKVDirect(model, enable_taps=mode, n_ctx=512, band1_max_slots=2,
+                                 ngl=int(os.environ.get("FOVEA_KV_TEST_NGL", "0")))
+
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "entry.ckvp"
-            with FoveaKVDirect(MODEL, enable_taps=False) as kv:
-                kv.pool_encode_page("entry", "red boat")
-                kv.pool_save_ckvp("entry", path)
-            with FoveaKVDirect(MODEL, enable_taps=True) as kv:
-                with self.assertRaises(FoveaKVError):
-                    kv.pool_load_ckvp("entry", path)
+            paths = [Path(folder) / f"{mode}.ckvp" for mode in (False, True)]
+            isolated = Path(folder) / "isolated.ckvp"
+            if not (hybrid or swa):
+                FoveaKVDirect.encode_ckvp_isolated(model, "red boat", isolated)
+            cold = {}
+            next_logits = {}
+            for mode in (False, True):
+                with engine(mode) as kv:
+                    if not swa:
+                        kv.set_sinks_text("Answer.")
+                    kv.pool_encode_page("entry", "red boat")
+                    self.assertEqual(any(kv.pool_get_wsig("entry")), mode)
+                    if not mode:
+                        with self.assertRaises(FoveaKVError) as error:
+                            kv.query_wsig(kv.tokenize("yes"))
+                        self.assertEqual(error.exception.status, FoveaKVStatus.ERR_UNSUPPORTED)
+                    kv.pool_save_ckvp("entry", paths[mode])
+                    kv.pool_set_state("entry", "SHARP")
+                    kv.stream_begin("yes")
+                    cold[mode] = kv.get_logits()
+                    kv.stream_append(" again")
+                    next_logits[mode] = kv.get_logits()
+            for mode in (False, True):
+                with engine(mode) as kv:
+                    if not swa:
+                        kv.set_sinks_text("Answer.")
+                    kv.pool_load_ckvp("entry", paths[mode])
+                    kv.pool_set_state("entry", "SHARP")
+                    kv.stream_begin("yes")
+                    self.assertEqual(cold[mode], kv.get_logits())
+                    before = kv.pool_stats()
+                    for path in ([paths[not mode]] if mode or hybrid or swa else [paths[True], isolated]):
+                        with self.assertRaisesRegex(FoveaKVError, "Flash Attention"):
+                            kv.pool_load_ckvp("incompatible", path)
+                        self.assertEqual(before, kv.pool_stats())
+                        self.assertEqual(cold[mode], kv.get_logits())
+                    kv.stream_append(" again")
+                    self.assertEqual(next_logits[mode], kv.get_logits())
+                    if mode and not (hybrid or swa):
+                        kv.pool_load_ckvp("isolated", isolated)
 
     @unittest.skipUnless(SWA, "set FOVEA_KV_TEST_SWA")
     def test_isolated_encoder_rejects_sliding_window(self):

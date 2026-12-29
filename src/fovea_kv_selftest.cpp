@@ -12,6 +12,7 @@
  */
 
 #include "fovea_kv.h"
+#include <memory>
 #include "llama.h"
 
 #include <algorithm>
@@ -47,6 +48,43 @@ static double now_us() {
 }
 
 static void selftest_quiet_log(enum ggml_log_level, const char *, void *) {}
+
+// Match the two production prefill batches while omitting the tap callback.
+static std::vector<float> prompt_reference(const std::string &path, int threads, bool taps,
+                                           const std::string &sink, const std::string &query) {
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+        llama_model_load_from_file(path.c_str(), mp), llama_model_free);
+    if (!model) return {};
+    auto cp = llama_context_default_params();
+    cp.n_ctx = 3072;
+    cp.n_batch = cp.n_ubatch = 256;
+    cp.kv_unified = true;
+    cp.offload_kqv = cp.op_offload = false;
+    cp.n_threads = cp.n_threads_batch = threads;
+    cp.flash_attn_type = taps ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
+    if (!ctx) return {};
+    const auto *vocab = llama_model_get_vocab(model.get());
+    llama_pos pos = 0;
+    for (auto *text : {&sink, &query}) {
+        std::vector<int32_t> ids(text->size() + 8);
+        auto n = llama_tokenize(vocab, text->data(), text->size(), ids.data(), ids.size(), false, false);
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
+            llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
+        if (n < 1 || !batch) return {};
+        for (int i = 0; i < n; ++i, ++pos) {
+            int row = llama_batch_ext_add_token(batch.get(), 0, ids[i]);
+            if (row < 0 || !llama_batch_ext_set_pos(batch.get(), row, &pos) ||
+                !llama_batch_ext_set_output_logits(batch.get(), row, text == &query && i == n - 1)) return {};
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) return {};
+    }
+    auto *logits = llama_get_logits_ith(ctx.get(), -1);
+    if (!logits) return {};
+    return {logits, logits + llama_vocab_n_tokens(vocab)};
+}
 
 static bool run_independent_gap17_ref(const std::string &model_path, int32_t threads,
                                       std::vector<float> &out_cat, std::vector<float> &out_dog) {
@@ -441,7 +479,14 @@ int main(int argc, char **argv) {
             if (inject_t2_nan && !logits_4b_taps_on.empty()) {
                 logits_4b_taps_on[0] = std::numeric_limits<float>::quiet_NaN();
             }
-            compare_f32_finite(logits_4b_taps_off, logits_4b_taps_on, t2_max_logit_diff, t2_nonfinite);
+            for (bool taps : {false, true}) {
+                const auto ref = prompt_reference(model_4b, threads, taps, sink_text, prompt_text);
+                double diff;
+                uint32_t nonfinite;
+                compare_f32_finite(ref, taps ? logits_4b_taps_on : logits_4b_taps_off, diff, nonfinite);
+                t2_max_logit_diff = std::max(t2_max_logit_diff, diff);
+                t2_nonfinite += nonfinite;
+            }
             t2_pass = (t2_nonfinite == 0u && t2_max_logit_diff == 0.0 && logits_4b_taps_on.size() == info_4b_auto.vocab_size);
         }
     }

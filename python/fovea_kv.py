@@ -19,6 +19,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+__version__ = "2.3.2"
 FOVEA_KV_ABI_VERSION = 1
 FOVEA_KV_MAX_BOKEH_DELTA = 2048
 FOVEA_KV_SHA256_HEX_LEN = 65

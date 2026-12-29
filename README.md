@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.3.1-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.3.1"></a>
+  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.3.2"></a>
   <img src="https://img.shields.io/badge/ABI-C%2B%2B20%20%2F%20C11%20v1-818CF8?style=flat-square&labelColor=0F172A" alt="C++20 / C11 ABI v1">
   <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
   <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
@@ -11,7 +11,7 @@
   <a href="https://github.com/statusNone/anamnesis-v2"><img src="https://img.shields.io/badge/companion-anamnesis--v2-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis-v2"></a>
 </p>
 
-# fovea-kv v2.3.1
+# fovea-kv v2.3.2
 
 [Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis-v2#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
 
@@ -32,6 +32,14 @@ See the [contributor guide](AGENTS.md) for ABI invariants and verification comma
 - **Band 2** holds the live stream. Evicting old tokens leaves both the prefix and mounted pages intact.
 
 The gaze tap sums attention by page. The `W_sig` tap reads residual vectors at a separate layer. Both can run during decode. The pool supports optional LRU eviction. Pure GQA continues to read and write `CKVP0001`. On the first relocation of a position-zero page, the driver retains its original KV image in host memory until eviction. This costs one serialized page per relocated page and preserves exact snapshot logits across lossy FP16 rotary shifts. On hybrid models the same pool calls read and write `CKVP0002`.
+
+Pool encoding and saving bind snapshots to the resolved attention kernel. Before exposing a taps-disabled native handle, the driver runs one isolated token. If the fused operation executes, the driver clears all KV and recurrent probe state and keeps AUTO. Otherwise it frees that context and opens a fresh one with explicit DISABLED to obtain stock's legacy V-cache layout. A fused handle rejects non-flash files and a fallback handle rejects fused files. The non-flash fallback accepts both legacy signature-bearing and untapped files. A tapped reader still requires a signature. The standalone isolated encoder produces a non-flash `CKVP0001` with `W_sig`. On a mismatch, cold-encode the original text with `fovea_kv_pool_encode_page` and save with `fovea_kv_pool_save_ckvp`.
+
+In v2.3.2, disabling taps also disables residual signature capture. A native encoded page then has a zero-filled `W_sig`, and `fovea_kv_query_wsig` returns `ERR_UNSUPPORTED`. Tapped handles still collect residual signatures and the materialized softmax rows needed for gaze.
+
+On a laptop RTX 4050, Qwen3-4B Q6_K ran at **2,537 / 49.0 tokens/s** for prefill / decode with AUTO and **2,373 / 46.5** with taps enabled. Peak process VRAM was **3,392 / 3,414 MiB** respectively. Across all four tested GGUFs, SHARP and calibrated BOKEH matched independent, same-mode stock logits exactly on CPU and CUDA. [Four-model measurements and reproduction](docs/verification.md#flash-attention-in-v232)
+
+This release also fixes alternating CPU logits on Qwen3.5 and Gemma-2 handles. Resetting the stream, clearing the pool and setting the same base-model sinks used to re-encode them into alternating cache rows. The driver reuses the resident prefix. Gemma’s isolated page encoder also shares the original sink rows during prefill. On CPU and CUDA, five consecutive BOKEH +2048 queries with a nonempty sink now match the stock reference exactly in both tap modes.
 
 Set the same Band-0 sink text on the destination handle, load the page with `fovea_kv_pool_load_ckvp`, and mount it SHARP. At its canonical position immediately after the sinks, the page reuses its global KV image with zero page forward passes. Retained token IDs support re-encoding at another position. Saving a relocated page canonicalizes it in a scratch sequence. After changing sinks, encode the page again before saving. Hybrid snapshots require base-model sinks. Isolated encode remains a full-attention operation.
 
@@ -82,7 +90,7 @@ Three quarters of each hybrid’s layers are recurrent and cannot attend directl
 - **Optical isolation.** An application-level authority gate framed flagged pages as data and applied BOKEH +1024. Live injection successes fell from **10/48 to 2/48** on Qwen3-4B and **3/48 to 0/48** on Qwen3.5-4B. Both retained **56/56** benign answers. Permanent-admission decisions were dry runs. The gate also quarantined 31/32 and 32/32 legitimate imperatives, respectively.
 - **Temporal supersession.** On 24 revision chains, promoting the current revision to SHARP improved latest-value answers over a flat SHARP mount from **18/24 to 24/24** on Qwen3-4B, **12/24 to 23/24** on Qwen3.5-4B and **10/24 to 24/24** on Dory. Older pages moved to BOKEH where supported or offstage on NoPE.
 
-The zero-fork integration compiles against public `llama.h`. Its `cb_eval` callback depends on internal ggml tensor names and execution order, including `inp_pos`, `cache_k_l*` and `kq_soft_max-*`. Flash Attention is disabled to expose attention weights. Mounted page tokens occupy KV cells within `n_ctx` and consume attention FLOPs at decode. Mounting avoids re-stuffing the page into the Band-2 query.
+The zero-fork integration compiles against public `llama.h`. Its `cb_eval` callback depends on internal ggml tensor names and execution order, including `inp_pos`, `cache_k_l*` and `kq_soft_max-*`. The default tapped context uses non-flash attention to expose probabilities. Setting `enable_taps=false` requests stock llama.cpp AUTO Flash Attention. Kernel selection depends on the backend and model. Mounted page tokens occupy KV cells within `n_ctx` and consume attention FLOPs at decode. Mounting avoids re-stuffing the page into the Band-2 query.
 
 ## Sliding-window and global attention
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 2.3.1 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.3.2 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)
@@ -196,6 +196,39 @@ install(FILES "${CMAKE_BINARY_DIR}/fovea-kv.pc"
 
 include(CTest)
 if(BUILD_TESTING)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(flash_test tests/flash_test.cpp)
+        target_include_directories(flash_test PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+        target_compile_options(flash_test PRIVATE ${FOVEA_COMMON_FLAGS})
+        target_link_libraries(flash_test PRIVATE fovea_kv ${LLAMA_LIB} ${GGML_BASE_LIB} ${CMAKE_DL_LIBS})
+        add_library(flash_capability MODULE tests/flash_capability.cpp)
+        target_include_directories(flash_capability PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+        target_compile_options(flash_capability PRIVATE ${FOVEA_COMMON_FLAGS})
+        target_link_options(flash_capability PRIVATE -Wl,--no-as-needed)
+        target_link_libraries(flash_capability PRIVATE ${LLAMA_LIB} ${GGML_BASE_LIB} ${CMAKE_DL_LIBS})
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        foreach(kind IN ITEMS MODEL HYBRID)
+            if(Python3_Interpreter_FOUND AND EXISTS "$ENV{FOVEA_KV_TEST_${kind}}")
+                add_test(NAME flash_snapshot_${kind} COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_SOURCE_DIR}/tests/flash_snapshot_test.py" "$ENV{FOVEA_KV_TEST_${kind}}")
+                set_tests_properties(flash_snapshot_${kind} PROPERTIES ENVIRONMENT
+                    "CUDA_VISIBLE_DEVICES=;PYTHONPATH=${CMAKE_SOURCE_DIR}/python;FOVEA_KV_LIB_PATH=$<TARGET_FILE:fovea_kv>;LD_PRELOAD=$<TARGET_FILE:flash_capability>")
+            endif()
+        endforeach()
+        function(add_flash_checks name model delta)
+            if(EXISTS "${model}")
+                foreach(taps IN ITEMS 0 1)
+                    add_test(NAME ${name}_taps_${taps} COMMAND flash_test "${model}" 0 ${delta} ${taps} ${ARGN})
+                    set_tests_properties(${name}_taps_${taps} PROPERTIES ENVIRONMENT
+                        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+                endforeach()
+            endif()
+        endfunction()
+        add_flash_checks(flash "$ENV{FOVEA_KV_TEST_MODEL}" 256)
+        add_flash_checks(flash_hybrid "$ENV{FOVEA_KV_TEST_HYBRID}" 2048)
+        add_flash_checks(flash_qsa "$ENV{FOVEA_KV_TEST_QSA}" 2048)
+        add_flash_checks(flash_swa "$ENV{FOVEA_KV_TEST_SWA}" 2048 "${CMAKE_SOURCE_DIR}/docs/gemma-2-2b-it-Q6_K.fovea.json")
+    endif()
     if(FOVEA_KV_BUILD_FAULT_TEST AND DEFINED ENV{FOVEA_KV_TEST_HYBRID})
         add_test(NAME hybrid COMMAND "${CMAKE_SOURCE_DIR}/tests/hybrid_copy_test.sh"
             "$<TARGET_FILE_DIR:hybrid_test>" "$ENV{FOVEA_KV_TEST_HYBRID}"
@@ -205,7 +238,8 @@ if(BUILD_TESTING)
     endif()
     if(FOVEA_KV_BUILD_FAULT_TEST AND EXISTS "$ENV{FOVEA_KV_TEST_MODEL}")
         add_test(NAME rollback COMMAND fovea_kv_rollback_test --model "$ENV{FOVEA_KV_TEST_MODEL}")
-        set_tests_properties(rollback PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
+        add_test(NAME rollback_no_taps COMMAND fovea_kv_rollback_test --model "$ENV{FOVEA_KV_TEST_MODEL}" --no-taps)
+        set_tests_properties(rollback rollback_no_taps PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
     endif()
     add_executable(fovea_profile_test tests/profile_test.cpp)
     target_compile_options(fovea_profile_test PRIVATE ${FOVEA_COMMON_FLAGS})

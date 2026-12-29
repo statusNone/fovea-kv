@@ -1,4 +1,43 @@
-# fovea-kv v2.2.0 verification
+# fovea-kv verification
+
+## Flash Attention in v2.3.2
+
+The four GGUFs below each ran on a Ryzen 7 8845HS CPU and a 6 GiB RTX 4050 Laptop GPU with stock llama.cpp. AUTO completed the indicated number of `GGML_OP_FLASH_ATTN_EXT` nodes during one appended probe token. The CUDA run checked that every fused result resided on the GPU. With taps enabled, the executed graph instead had zero fused attention nodes and the same number of softmax nodes. The probe used an extra token after the parity measurements because observing an intermediate can change backend fusion.
+
+| GGUF | BOKEH gap | Fused nodes CPU / CUDA | CPU prefill AUTO / OFF | CPU decode AUTO / OFF | CUDA prefill AUTO / OFF | CUDA decode AUTO / OFF | CUDA process MiB AUTO / OFF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B Q8_0 | 256 | 28 / 28 | 295.98 / 264.28 | 61.63 / 57.45 | 6102.78 / 5616.70 | 191.44 / 176.94 | 832 / 852 |
+| Qwen3-4B-Instruct-2507 Q6_K | 1024 | 36 / 36 | 125.52 / 106.42 | 12.92 / 12.82 | 2537.17 / 2372.88 | 49.01 / 46.50 | 3392 / 3414 |
+| Qwen3.5-4B Q6_K | 2048 | 8 / 8 | 104.39 / 101.56 | 12.02 / 12.05 | 2010.11 / 1976.36 | 44.48 / 44.12 | 4096 / 4116 |
+| Gemma-2-2B-it Q6_K | 2048 | 26 / 26 | 212.52 / 187.67 | 19.75 / 18.43 | 2882.97 / 2771.54 | 66.71 / 65.34 | 2322 / 2342 |
+
+Each pair gives AUTO (taps off) followed by DISABLED (taps on). Rates are end-to-end tokens/s measured serially after the other verification jobs completed. The Python benchmark prefills 128 tokens and forces 16 decode tokens, with 4 CPU threads, a 512-token context, microbatch 128, FP16 KV and per-token gaze/signature collection disabled. It synchronizes the final logits and reports the median of three iterations after one warmup. NVML sampled peak process memory every 50 ms. CPU-only probes opened zero NVIDIA file descriptors. Host load and desktop GPU activity varied during testing.
+
+For all 16 model/device/mode combinations, SHARP and the listed BOKEH gap had **0.000000** maximum absolute error over the full vocabulary against a separate stock context in the same attention mode. For pure attention and Gemma, the following token also matched exactly. Qwen3.5 compared against a single-sequence reference with only the page's recurrent contribution discarded. Its five consecutive reset/clear/identical-sink/page/query cycles stayed at zero drift in both modes and on both devices. Warm mounting preserved the post-sink recurrent state byte for byte. In the older tapped CPU handle an identical sink was redundantly re-prefilled, changing the physical order of sink and page KV cells on alternating cycles. The resulting attention-reduction differences grew to 0.261491 in the output logits. Reusing the resident base-model sink prefix keeps the row order stable. On Gemma-2 the same nonempty-sink sequence previously alternated by 2.429419 in the released non-flash CPU build and by 1.670281 with AUTO before the fix. The old sink/page activations were identical across cycles. In both SWA and global caches the sink and query exchanged physical rows 0 and 1 around the page in row 2. The first query attention output differed by 2.38e-7 at layer 0, growing through subsequent quantized layers. Holding the sink fixed alone removed the oscillation but left a 1.200945 difference against the AUTO stock reference because re-encoding a duplicate sink left the query in a hole before the page. Sharing the resident base-model sink rows during the isolated page prefill removes that duplicate. The resulting conditioned SHARP and +2048 logits, including the following token, match stock on CPU and CUDA. The 4096-position SWA overflow guard still rejects invalid spans before mutation.
+
+With taps enabled, a forced token in each calibrated BOKEH configuration returned a nonzero residual signature. The largest gaze conservation error across the four models and both devices was 1.571e-7, below the 1e-6 threshold.
+
+AUTO also exercised the grouped path on a four-layer Qwen4Exp fixture (one fused node, four additional softmax nodes on each device). QSA is therefore model- and backend-dependent. A test-only capability override made the CUDA backend decline the fused operation on Qwen3-0.6B. Stock AUTO selected the ordinary graph (zero fused nodes, 28 softmax nodes) and both SHARP and BOKEH still matched the stock reference. The driver leaves capability detection to llama.cpp.
+
+The startup probe matters for warm files. When CUDA declined the fused kernel, stock AUTO selected softmax but retained an untransposed V-cache allocation. Stock rejected a genuine older snapshot with an incompatible V transposition. Two AUTO handles with different executed kernels could also accept each other’s native layout yet produce different warm logits (Qwen3-0.6B maximum error 0.409214 in one direction, 0.350755 in the other). The driver observes the completed fused operation on a single token before publishing the handle, clears fused probe state or recreates the fallback context with explicit DISABLED, and binds the saved file to the resolved kernel.
+
+Matching-kernel warm restores reproduce cold logits and continuation exactly. Cross-kernel attempts reject before native restore. Tests check unchanged statistics, the current logits and the next token. The explicit non-flash fallback loads the original non-flash layouts. Untapped readers accept signature-bearing pages, while tapped readers require a signature. The standalone isolated encoder still writes non-flash full-attention snapshots.
+
+```sh
+export LD_LIBRARY_PATH="$PWD/build"
+export PYTHONPATH="$PWD/python"
+export FOVEA_KV_LIB_PATH="$PWD/build/libfovea_kv.so"
+# MODEL is a local GGUF. Supply its calibrated gap and optional profile.
+build/flash_test "$MODEL" 99 "$GAP" 0
+build/flash_test "$MODEL" 99 "$GAP" 1
+# On Qwen3-0.6B, exercise AUTO with the fused GPU kernel unavailable.
+LD_PRELOAD="$PWD/build/libflash_capability.so" FOVEA_TEST_FLASH_FALLBACK=gpu \
+  build/flash_test "$MODEL_06B" 99 256 0 --deny-flash-kernel
+python tests/flash_bench.py "$MODEL" --ngl 99
+python tests/flash_bench.py "$MODEL" --ngl 99 --taps
+```
+
+## Warm snapshots in v2.2.0
 
 Cold and restored hybrid pages produced identical full-vocabulary logits, page signatures, gaze masses and continuation logits on CPU and the RTX 4050 Laptop GPU. Dory used four loops, last-loop KV, six global layers and gaze L26. Qwen3.5 used eight global layers and gaze L19. Both matched at SHARP delta zero and with two pages mounted. Qwen3.5 also matched with a BOKEH page followed by a SHARP page relocated across a +2048 gap. The maximum absolute logit error was **0.000000**. The post-mount recurrent state matched the post-sink snapshot byte for byte on both devices, for **0.000000** observed bleed.
 
@@ -113,7 +152,7 @@ The upstream source revision was `237d04487aef89b40e1b564bda5843308ac71b48`. The
 | Interleaved SWA/global | Global softmax, `l_out` on either layer type | Gemma defaults to alternating layers and a 4096 window. Muse Glimmer 1.5 uses three SWA layers for each global layer, 52 layers and a 2048 window. Both report false for recurrent-hybrid detection. Muse reports model-level NORM RoPE but restricts rotation to SWA layers. Global NoPE disables BOKEH. |
 | DeltaNet with full attention or QSA | Qwen3.5 uses the existing full-attention softmax and `l_out`. Qwen4 uses the non-flash QSA selection mask, softmax and `l_last-<layer>`. | Qwen4-35B-A3B maps to `qwen4exp`, reports hybrid and IMRoPE, and has 30 DeltaNet and 10 attention layers. The signature reader averages the residual streams at each token before pooling tokens. |
 
-On Qwen4, the non-flash mask covers physical cache columns, including zeros in the probability row for unselected cells. The 2048-token indexer budget limits which cells receive attention. The grouped flash path can gather selected rows and omits the ordinary softmax tap. The driver disables flash attention. The QSA top-k scores and value-weighted outputs are unsuitable substitutes for gaze. Interleaved SWA also has two physical index tensors with the same name. The destination key-cache layer identifies which one supplied a row. [Qwen4 graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/qwen4exp.cpp) · [Qwen4 configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) · [Muse graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/muse-glimmer.cpp) · [Muse configuration](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/config.json) · [Gemma graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/gemma2.cpp)
+On Qwen4, the non-flash mask covers physical cache columns, including zeros in the probability row for unselected cells. The 2048-token indexer budget limits which cells receive attention. The grouped flash path can gather selected rows and omits the ordinary softmax tap. Tapped handles disable flash attention to collect gaze. The QSA top-k scores and value-weighted outputs are unsuitable substitutes for gaze. Interleaved SWA also has two physical index tensors with the same name. The destination key-cache layer identifies which one supplied a row. [Qwen4 graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/qwen4exp.cpp) · [Qwen4 configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json) · [Muse graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/muse-glimmer.cpp) · [Muse configuration](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/config.json) · [Gemma graph](https://github.com/ggml-org/llama.cpp/blob/237d04487aef89b40e1b564bda5843308ac71b48/src/models/gemma2.cpp)
 
 ## Hybrid sequence copies
 

@@ -48,6 +48,7 @@
 extern "C" {
 #endif
 
+#define FOVEA_KV_VERSION_STRING   "2.3.2"
 #define FOVEA_KV_ABI_VERSION      1u
 #define FOVEA_KV_MAX_BOKEH_DELTA  2048
 #define FOVEA_KV_SHA256_HEX_LEN   65u
@@ -100,7 +101,7 @@ typedef struct fovea_kv_config {
     int32_t     gaze_layer;       /* -1 = global layer nearest round(0.583 * n_layer) */
     int32_t     wsig_layer;       /* -1 = auto round(0.639 * n_layer) -> L23/36L, L18/28L */
     bool        auto_evict_lru;   /* Auto-evict coldest inactive/LRU Band 1 page on pressure */
-    bool        enable_taps;      /* Install read-only ggml cb_eval taps (default true) */
+    bool        enable_taps;      /* Default true: non-flash telemetry. False: stock AUTO Flash Attention. */
 } fovea_kv_config_t;
 
 typedef struct fovea_kv_model_info {
@@ -337,6 +338,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_hud(fovea_kv_t *h,
                                                 uint32_t *out_n_tokens);
 
 /* 3. Band 1 (Hot KV Pool, Store-As-Base-KV, RoPE Bokeh, CKVP0001, Admission Control) */
+/* Pool encode + save binds the resolved kernel. Untapped AUTO keeps fused
+ * attention when available, otherwise uses the legacy DISABLED layout.
+ * A kernel mismatch on load leaves the existing pool and stream intact. */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_encode_page(fovea_kv_t *h,
                                                          const char *page_id,
                                                          const char *utf8_text,
@@ -364,6 +368,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_pool_load_ckvp(fovea_kv_t *h,
                                                        const char *page_id,
                                                        const char *path,
                                                        fovea_kv_page_meta_t *out_meta);
+/* Produces a non-flash CKVP0001 with W_sig for tapped and non-flash fallback
+ * handles. For a fused handle, cold-encode with fovea_kv_pool_encode_page. */
 FOVEA_KV_API fovea_kv_status_t fovea_kv_encode_ckvp_isolated(const char *model_path,
                                                              const char *utf8_text,
                                                              const char *out_path,

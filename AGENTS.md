@@ -23,6 +23,12 @@ Never call `fork()` after CUDA initialization. Run model-backed CPU checks with 
 
 ## Warm snapshots
 
+Keep the live callback installed in both modes for the position bridge. With taps off, request stock `LLAMA_FLASH_ATTN_TYPE_AUTO`. With taps on, force `DISABLED` for exact probability rows and residual signatures. Preserve identical resident base-model sinks on hybrid and SWA handles. For a conditioned SWA page, share the resident sink rows with the isolated page sequence and detach just the prefix after encoding. Duplicating a prefix can reorder the live sink, page and query rows and change CPU attention reductions. The five-cycle regression also compares to a stock single-sequence reference on Gemma-2.
+
+On the four tested CPU/CUDA models, the completed fused-node counts per probe token were 28, 36, 8 and 26 with AUTO and zero with taps on. All same-mode SHARP and calibrated BOKEH comparisons had zero max logit error. The RTX 4050 Qwen3-4B run used 3,392 MiB at 2,537/49.0 tok/s prefill/decode with AUTO and 3,414 MiB at 2,373/46.5 with taps on. [Full measurement conditions](docs/verification.md#flash-attention-in-v232)
+
+Pool encoding and saving bind snapshots to the resolved attention kernel. Before exposing a taps-disabled native handle, the driver runs one isolated token. If the fused operation executes, the driver clears all KV and recurrent probe state and keeps AUTO. Otherwise it frees that context and opens a fresh one with explicit DISABLED to obtain stock's legacy V-cache layout. A fused handle rejects non-flash files and a fallback handle rejects fused files. The non-flash fallback accepts both legacy signature-bearing and untapped files. A tapped reader still requires a signature. The standalone isolated encoder produces a non-flash `CKVP0001` with `W_sig`. On a mismatch, cold-encode the original text with `fovea_kv_pool_encode_page` and save with `fovea_kv_pool_save_ckvp`.
+
 Keep hybrid `CKVP0002` envelopes stateless. Bind the full model digest, architecture, base-model sink tokens, signature layer and canonical position. Verify lengths, checksum, signature finiteness and token IDs before staging. Restore the full attention-only page image with `LLAMA_STATE_SEQ_FLAGS_NONE`. Compare the partial recurrent state with the empty state on the same destination sequence. Commit through the pool transaction only after validating the restored span. Keep isolated hybrid encode fail-closed.
 
 Use the release ABI with `tests/warm_test.py MODEL --profile PROFILE` for cold-versus-warm parity. Use `--ngl 99 --trials 20` for GPU timing. Run `hybrid_test` with the copy guard for no-forward restore, whole-sequence copies, recurrent isolation and rollback. Record the llama backend separately for each model.
@@ -30,12 +36,14 @@ Use the release ABI with `tests/warm_test.py MODEL --profile PROFILE` for cold-v
 ## Build and verify
 
 From the repository root, supply stock shared llama.cpp and ggml libraries, OpenSSL, Jansson, CMake and Ninja. Set `SMALL_GGUF` and `LARGE_GGUF` to the test Qwen3 models.
+CTest registers model-dependent tests at configure time. For the hybrid, QSA and sliding-window cases, also set `FOVEA_KV_TEST_HYBRID`, `FOVEA_KV_TEST_QSA` and `FOVEA_KV_TEST_SWA` to their local GGUFs before running CMake.
 
 ```sh
+export FOVEA_KV_TEST_MODEL="$SMALL_GGUF"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFOVEA_KV_BUILD_FAULT_TEST=ON
 cmake --build build -j2
 export LD_LIBRARY_PATH="$PWD/build${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export FOVEA_KV_LIB_DIR="$PWD/build" FOVEA_KV_TEST_MODEL="$SMALL_GGUF"
+export FOVEA_KV_LIB_DIR="$PWD/build"
 export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD/python"
 ctest --test-dir build --output-on-failure
 build/fovea_kv_selftest --model-4b "$LARGE_GGUF" --model-06b "$SMALL_GGUF" --scratch-dir "${TMPDIR:-/tmp}" --out selftest.json
@@ -54,4 +62,6 @@ cmake -S . -B build-san -G Ninja -DFOVEA_KV_BUILD_FAULT_TEST=ON \
 cmake --build build-san --target fovea_kv_rollback_test -j2
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
     build-san/fovea_kv_rollback_test --model "$SMALL_GGUF" --out rollback.json
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+    build-san/fovea_kv_rollback_test --model "$SMALL_GGUF" --no-taps --out rollback-no-taps.json
 ```
