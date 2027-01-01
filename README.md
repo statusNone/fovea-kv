@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/hero.svg" alt="fovea-kv — Optical Band-1 KV-Cache Splicing for Stock llama.cpp" width="100%">
+  <img src="docs/social-preview.png" alt="fovea-kv — Optical Band-1 KV-Cache Splicing for Stock llama.cpp" width="100%">
 </p>
 
 <p align="center">
