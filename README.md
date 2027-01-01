@@ -8,18 +8,18 @@
   <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
   <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square&labelColor=0F172A" alt="MIT License"></a>
-  <a href="https://github.com/statusNone/anamnesis-v2"><img src="https://img.shields.io/badge/companion-anamnesis--v2-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis-v2"></a>
+  <a href="https://github.com/statusNone/anamnesis"><img src="https://img.shields.io/badge/companion-anamnesis-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis"></a>
 </p>
 
 # fovea-kv v2.3.2
 
-[Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis-v2#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
+[Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
 
 Mount text pages in a running model without putting page text in the query. Stock llama.cpp remains the default. Version 2.3 adds the C11 `fovea_kv_backend_v1_t` callback table for external engines, including NoPE page dimming, layer readouts and adjustable loop depth. [Backend ABI and Dory CPU example](docs/backends.md)
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
-See the [contributor guide](AGENTS.md) for ABI invariants and verification commands. For content-addressed pointer indexing, Okapi BM25/IDF with dynamic viewports, and multi-pack catalogs built on top of `fovea-kv`, see [`anamnesis-v2`](https://github.com/statusNone/anamnesis-v2).
+See the [contributor guide](AGENTS.md) for ABI invariants and verification commands. For content-addressed pointer indexing, Okapi BM25/IDF with dynamic viewports, and multi-pack catalogs built on top of `fovea-kv`, see [`anamnesis`](https://github.com/statusNone/anamnesis).
 
 ## One context, three bands
 
