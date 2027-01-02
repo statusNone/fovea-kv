@@ -2,22 +2,22 @@
 
 ## v2.4.0 Stage 1 & Prior Probe Reference Metrics
 
-### 32K Auto Flash Attention Speedup (Item `#303`, A100 `sm_80`)
+### 32K Auto Flash Attention Speedup (A100 `sm_80` Flagship Benchmark)
 
-From the frozen Item `#303` A100 `results.json` (`32,768` context, `32,704` actual prompt tokens, taps OFF vs taps ON):
+From the frozen A100 flagship benchmark report (`32,768` context, `32,704` actual prompt tokens, taps OFF vs taps ON):
 
 | Model | Prefill OFF / ON (tok/s) | Prefill Speedup | Decode OFF / ON (tok/s) | Decode Speedup | Peak VRAM (MiB) | Argmax Match | Max Abs Logit Err |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
 | Qwen3-32B | 1,231.00 / 529.96 | **2.3228×** (`2.323×`) | 32.11 / 18.05 | **1.7789×** (`1.779×`) | 33,720 | yes | 0.209467 |
 | Qwen3-14B | 2,350.66 / 1,273.22 | **1.8462×** (`1.846×`) | 55.78 / 38.65 | **1.4432×** (`1.443×`) | 20,750 | yes | 2.080556 |
 
-Across all six `#303` rows (`4K`, `16K`, `32K` on both models), strict cross-mode parity (`<= 0.001` max abs logit error) exceeded tolerance across flash vs non-flash quantized kernels (3/3 `32B` argmax matches; 2/3 `14B` argmax matches, mismatch at `16K` with max error `2.906292`). Note: `fused_nodes_taps_off` was not recorded (`-1`) in `#303`.
+Across all six A100 benchmark rows (`4K`, `16K`, `32K` on both models), strict cross-mode parity (`<= 0.001` max abs logit error) exceeded tolerance across flash vs non-flash quantized kernels (3/3 `32B` argmax matches; 2/3 `14B` argmax matches, mismatch at `16K` with max error `2.906292`). Fused-node counts were not recorded (`-1`) in that run.
 
-### Fovea Compass Specs & Audited Prototype Baseline (Items `#381` / `#387`, RTX 4050 `sm_89`)
+### Fovea Compass Specs & Prototype Baseline (RTX 4050 `sm_89`)
 
 - **Field budget (`N = 1,024`, `proj_dim = 256`, `hidden_dim = 2,560`):** `W_PK` `[256, 2560]` FP16 (`1.2500 MiB`) + centering bias `[256]` FP32 (`1 KiB`) + landmarks `[1024, 256]` FP16 (`0.5000 MiB`) + IDs/kinds (`0.0049 MiB`) + EMA `[256]` FP32 (`1 KiB`) + CSLS `hub_bias` `[1024]` FP32 (`4 KiB`) = **`1.7607 MiB`** (`7.3%` of `24.0 MiB` L2 cache).
-- **Prototype `#387` (`OCC-4B-Q6_K`, `8×256` tokens):** `Arm D ASYNC` (`EMA α=0.15, CSLS λ=1.0`) ran at `47.4898 tok/s` vs `Arm 0` `47.6237 tok/s` (`-0.2812%`), `cb=45.520 µs/tok` (`13.76×` faster than `626.433 µs/tok` CPU PCIe tap), isolated `two_kernel` p50 `39.936 µs` (`+0.128 µs` for both EMA + CSLS), `0/6` register spills on `sm_89`.
-- **v2.4.0 production hardening:** Closes both Astra `#381` Audit #2 and `#387` Audit #1 production-landing notes: (1) CSLS `hub_bias` restricted strictly to `FOVEA_KV_LM_TOPIC` in both GPU scan kernels and CPU scan, plus automatic clearing on slot creation/kind transitions; (2) fail-closed `cb_eval` validation (`0x0F` bitmask) with per-chunk `compass_rc` and `compass_seen` checks; (3) post-launch `stream_dirty` tracking before post-launch CUDA status checks.
+- **Prototype EMA+CSLS benchmark (`OCC-4B-Q6_K`, `8×256` tokens):** `Arm D ASYNC` (`EMA α=0.15, CSLS λ=1.0`) ran at `47.4898 tok/s` vs `Arm 0` `47.6237 tok/s` (`-0.2812%`), `cb=45.520 µs/tok` (`13.76×` faster than `626.433 µs/tok` CPU PCIe tap), isolated `two_kernel` p50 `39.936 µs` (`+0.128 µs` for both EMA + CSLS), `0/6` register spills on `sm_89`.
+- **v2.4.0 production hardening:** (1) CSLS `hub_bias` restricted strictly to `FOVEA_KV_LM_TOPIC` in both GPU scan kernels and CPU scan, plus automatic clearing on slot creation/kind transitions; (2) fail-closed strict-dense `cb_eval` validation (`0x0F` bitmask + aligned 3D multi-stream QSA `l_last-` reduction) with per-chunk `compass_rc` and `compass_seen` checks; (3) post-launch `stream_dirty` tracking, ordered mirror publication via `ev_mirror_ready`, cleared borrowed hit pointers, immediate per-kernel launch error checks, and `hidden_dim <= 8192` (`<= 32 KiB` dynamic smem).
 
 ### Stage-2 Live GPU Verification Slot (`PENDING`)
 

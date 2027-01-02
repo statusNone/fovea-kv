@@ -6,17 +6,22 @@
  *   - In-place on a CUDA device pointer inside ggml cb_eval (zero full-vector D2H,
  *     120-byte pinned hit packet, race-free last-retiring-CTA FP32 EMA writeback,
  *     cross-stream cudaStreamWaitEvent + post-launch stream_dirty tracking), OR
- *   - Purely on CPU host buffers (always available, even with CUDA hidden/disabled).
+ *   - Purely on CPU host buffers (runs strictly on CPU with zero CUDA calls on
+ *     fresh/CPU-only contexts; synchronizes and pulls device EMA state if called
+ *     on a context previously evaluated on GPU).
  *
  * Pure C11: zero CUDA headers required, zero <assert.h> or abort().
  *
- * Astra Audit #1/#2 hardening:
+ * Safety invariants:
  *   - CSLS hubness-centering bias (-lambda_hub * hub_bias[i]) is applied STRICTLY
  *     when slot kind == FOVEA_KV_LM_TOPIC across both GPU and CPU scan paths.
  *   - Updating a slot clears hub_bias[slot] = 0.0f whenever the slot is newly
  *     activated, its kind changes, or its kind is non-TOPIC.
  *   - Upload zeroes unused tail [count..max_landmarks) and masks FOVEA_KV_LM_EMPTY
  *     and FOVEA_KV_COMPASS_INVALID_ID from ranking on both CPU and GPU.
+ *   - Dimensions: hidden_dim even in [2, 8192] (keeps dynamic shared memory <= 32 KiB,
+ *     inside the universal 48 KiB block limit with zero opt-in), proj_dim even in
+ *     [2, 512], max_landmarks in [1, 65536], top_k == 8.
  *   - Thread safety: single-owner context (serialize concurrent calls externally).
  */
 #ifndef FOVEA_KV_COMPASS_H
@@ -197,7 +202,8 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_device_ptr(
     int32_t                 sync_mode,
     fovea_kv_compass_hit_t *h_out_pinned);
 
-/* Extended device pointer evaluation supporting padded row strides (>= hidden_dim * elem_size). */
+/* Extended device pointer evaluation supporting aligned row strides
+ * (>= hidden_dim * elem_size, multiple of elem_size). */
 FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_device_ptr_strided(
     fovea_kv_compass_t     *ctx,
     const void             *d_hidden,
@@ -214,7 +220,8 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_wait(
     fovea_kv_compass_t     *ctx,
     fovea_kv_compass_hit_t *h_out_pinned);
 
-/* Pure-CPU host evaluation (always available; zero CUDA calls even in CUDA builds). */
+/* Pure-CPU host evaluation. Runs with zero CUDA calls on fresh/CPU-only contexts;
+ * synchronizes and pulls device EMA state if called after a prior GPU evaluation. */
 FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_host(
     fovea_kv_compass_t     *ctx,
     const float            *h_hidden_f32,
@@ -222,7 +229,8 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_host(
     int32_t                 pool_mode,
     fovea_kv_compass_hit_t *out_hit);
 
-/* Extended pure-CPU host evaluation supporting FP16/FP32 and padded row strides. */
+/* Extended pure-CPU host evaluation supporting FP16/FP32 and aligned row strides
+ * (>= hidden_dim * elem_size, multiple of elem_size). */
 FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_host_strided(
     fovea_kv_compass_t     *ctx,
     const void             *h_hidden,

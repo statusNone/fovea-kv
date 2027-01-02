@@ -14,6 +14,7 @@ import ctypes
 import json
 import os
 import subprocess
+import weakref
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -645,6 +646,12 @@ def save_pack_cal_toml(
 class FoveaCompass:
     """In-process ctypes wrapper for the v2.4.0 Fovea W_PK Compass."""
 
+    @staticmethod
+    def _checked_dim(val: Any, name: str) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"{name} must be an integer")
+        return val
+
     def __init__(
         self,
         hidden_dim: int,
@@ -654,17 +661,48 @@ class FoveaCompass:
         *,
         lib_path: str | Path = DEFAULT_LIB_PATH,
     ) -> None:
+        h_dim = self._checked_dim(hidden_dim, "hidden_dim")
+        p_dim = self._checked_dim(proj_dim, "proj_dim")
+        m_lm = self._checked_dim(max_landmarks, "max_landmarks")
+        tk = self._checked_dim(top_k, "top_k")
+        if h_dim < 2 or h_dim > 8192 or (h_dim & 1) != 0:
+            raise ValueError("hidden_dim must be even and in [2, 8192]")
+        if p_dim < 2 or p_dim > 512 or (p_dim & 1) != 0:
+            raise ValueError("proj_dim must be even and in [2, 512]")
+        if m_lm < 1 or m_lm > 65536:
+            raise ValueError("max_landmarks must be in [1, 65536]")
+        if tk != 8:
+            raise ValueError("top_k must be 8")
+
         self._lib = _bind_lib(Path(lib_path))
-        self.hidden_dim = int(hidden_dim)
-        self.proj_dim = int(proj_dim)
-        self.max_landmarks = int(max_landmarks)
-        ptr = self._lib.fovea_kv_compass_create(
-            self.hidden_dim, self.proj_dim, self.max_landmarks, int(top_k)
-        )
+        self._hidden_dim = h_dim
+        self._proj_dim = p_dim
+        self._max_landmarks = m_lm
+        self._attached_to: Optional[weakref.ReferenceType["FoveaKVDirect"]] = None
+        ptr = self._lib.fovea_kv_compass_create(h_dim, p_dim, m_lm, tk)
         if not ptr:
             msg = self._lib.fovea_kv_compass_last_error()
             raise FoveaKVError(-1, msg.decode("utf-8", errors="replace") if msg else "compass create failed")
         self._h = ctypes.c_void_p(ptr)
+
+    @property
+    def hidden_dim(self) -> int:
+        return self._hidden_dim
+
+    @property
+    def proj_dim(self) -> int:
+        return self._proj_dim
+
+    @property
+    def max_landmarks(self) -> int:
+        return self._max_landmarks
+
+    def _is_attached(self) -> bool:
+        ref = getattr(self, "_attached_to", None)
+        if ref is None:
+            return False
+        owner = ref()
+        return owner is not None and bool(getattr(owner, "_h", None) and owner._h.value)
 
     def _check(self, rc: int) -> None:
         if rc != 0:
@@ -678,13 +716,21 @@ class FoveaCompass:
         self.close()
 
     def close(self) -> None:
+        if self._is_attached():
+            raise FoveaKVError(
+                FoveaKVStatus.ERR_INVALID_ARG,
+                "Cannot close FoveaCompass while attached to an open FoveaKVDirect handle; call detach_compass() first",
+            )
+        self._attached_to = None
         if getattr(self, "_h", None) and self._h.value:
             self._lib.fovea_kv_compass_destroy(self._h)
             self._h = ctypes.c_void_p(0)
 
     def __del__(self) -> None:
         try:
-            self.close()
+            if not self._is_attached() and getattr(self, "_h", None) and self._h.value:
+                self._lib.fovea_kv_compass_destroy(self._h)
+                self._h = ctypes.c_void_p(0)
         except Exception:
             pass
 
@@ -905,13 +951,28 @@ class FoveaKVDirect:
         pool_mode: int = FOVEA_KV_COMPASS_POOL_LAST_ROW,
         sync_mode: int = FOVEA_KV_COMPASS_SYNC_IMMEDIATE,
     ) -> None:
-        self._compass = compass
+        if not getattr(compass, "_h", None) or not compass._h.value:
+            raise FoveaKVError(FoveaKVStatus.ERR_INVALID_ARG, "Cannot attach a closed FoveaCompass")
+        prev = getattr(self, "_compass", None)
+        if compass._is_attached() and compass is not prev:
+            raise FoveaKVError(
+                FoveaKVStatus.ERR_INVALID_ARG,
+                "FoveaCompass is already attached to another open FoveaKVDirect handle",
+            )
+        # Keep `prev` alive and untouched until native commit succeeds.
         self._check(
             self._lib.fovea_kv_attach_compass(self._h, compass._h, int(tap_layer), int(pool_mode), int(sync_mode))
         )
+        if prev is not None and prev is not compass:
+            prev._attached_to = None
+        self._compass = compass
+        compass._attached_to = weakref.ref(self)
 
     def detach_compass(self) -> None:
+        prev = getattr(self, "_compass", None)
         self._check(self._lib.fovea_kv_detach_compass(self._h))
+        if prev is not None:
+            prev._attached_to = None
         self._compass = None
 
     def last_compass_hit(self) -> CompassHit:
@@ -932,9 +993,19 @@ class FoveaKVDirect:
         self.close()
 
     def close(self) -> None:
+        prev = getattr(self, "_compass", None)
         if getattr(self, "_h", None) and self._h.value:
+            if prev is not None:
+                try:
+                    self._lib.fovea_kv_detach_compass(self._h)
+                except Exception:
+                    pass
+                prev._attached_to = None
             self._lib.fovea_kv_close(self._h)
             self._h = ctypes.c_void_p(0)
+        elif prev is not None:
+            prev._attached_to = None
+        self._compass = None
 
     def __del__(self) -> None:
         try:

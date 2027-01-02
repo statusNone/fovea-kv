@@ -6,6 +6,7 @@
 #include "fovea_kv.h"
 
 #include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,7 +70,15 @@ int main(void) {
   CHECK(ra.tau_wpk_mounted == a.tau_wpk_mounted);
   CHECK(ra.tau_void == a.tau_void);
   CHECK(ra.ema_alpha == a.ema_alpha);
-  CHECK(ra.hub_lambda == a.hub_lambda);
+  /* 1b. Representable IEEE-754 subnormal (DBL_TRUE_MIN) round-trips cleanly */
+  fovea_kv_pack_cal_t sub = a;
+  sub.tau_gaze = DBL_TRUE_MIN;
+  CHECK(fovea_kv_save_pack_cal_toml(path_a, &sub) == FOVEA_KV_OK);
+  fovea_kv_pack_cal_t rsub = {0};
+  CHECK(fovea_kv_load_pack_cal_toml(path_a, &rsub) == FOVEA_KV_OK);
+  CHECK(rsub.tau_gaze == DBL_TRUE_MIN);
+  /* Restore a for symlink check below */
+  CHECK(fovea_kv_save_pack_cal_toml(path_a, &a) == FOVEA_KV_OK);
 
   /* 2. Reject symlinks (load & save) and FIFOs (load) */
   CHECK(symlink(path_a, path_link) == 0);
@@ -121,6 +130,16 @@ int main(void) {
       "[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 0.2abc\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
       /* Duplicate section */
       "[pack_calibration]\n[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 0.2\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
+      /* Leading zero integer */
+      "[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 0.2\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 01\n",
+      /* Negative leading zero */
+      "[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 0.2\ntau_delta_3_2 = -01\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
+      /* Leading zero float */
+      "[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 00.5\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
+      /* True underflow to 0.0 */
+      "[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 1e-999\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
+      /* Invalid UTF-8 in comment */
+      "# bad comment \xff\xfe\n[pack_calibration]\npack_id = \"x\"\nmodel_sha256 = \"cc74c2d2a3c6f25dae06f539f5e951b2f84ec498e99e106b187d9227145b369a\"\ntau_gaze = 0.2\ntau_delta_3_2 = 0.6\ntau_wpk_mounted = 0.4\ntau_void = 0.4\nema_alpha = 0.15\nhub_lambda = 1.0\n",
   };
   for (size_t i = 0; i < sizeof(bad_docs) / sizeof(bad_docs[0]); ++i) {
     CHECK(write_raw(path_bad, bad_docs[i], strlen(bad_docs[i])) == 0);

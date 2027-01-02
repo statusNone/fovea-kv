@@ -116,13 +116,19 @@ std::vector<double> ref_project(
 int main() {
     CHECK(fovea_kv_compass_abi_version() == FOVEA_KV_COMPASS_ABI_VERSION);
 
-    /* 1. Dimension rejection */
+    /* 1. Dimension rejection (including hidden_dim > 8192 smem safety cap) */
     CHECK(fovea_kv_compass_create(7, 4, 16, 8) == nullptr);     /* odd hidden_dim */
     CHECK(fovea_kv_compass_create(8, 3, 16, 8) == nullptr);     /* odd proj_dim */
     CHECK(fovea_kv_compass_create(8, 514, 16, 8) == nullptr);   /* proj_dim > 512 */
+    CHECK(fovea_kv_compass_create(8194, 4, 16, 8) == nullptr);  /* > 8192 exceeds default 48 KiB smem */
     CHECK(fovea_kv_compass_create(8, 4, 0, 8) == nullptr);      /* max_landmarks == 0 */
     CHECK(fovea_kv_compass_create(8, 4, 16, 4) == nullptr);     /* top_k != 8 */
     CHECK(fovea_kv_compass_create(0, 4, 16, 8) == nullptr);
+    {
+        fovea_kv_compass_t *c_max = fovea_kv_compass_create(8192, 4, 4, 8);
+        CHECK(c_max != nullptr);
+        fovea_kv_compass_destroy(c_max);
+    }
 
     constexpr int32_t D = 8;
     constexpr int32_t P = 4;
@@ -332,7 +338,7 @@ int main() {
     CHECK(fovea_kv_compass_eval_host(c, h_nan.data(), 1, FOVEA_KV_COMPASS_POOL_LAST_ROW, &hit) ==
           FOVEA_KV_COMPASS_ERR_ARG);
 
-    /* 5. Astra Production Fix #2 fail-closed callback validation bitmask (0x0F) */
+    /* 5. Fail-closed callback validation bitmask (0x0F) + strict dense stride + 3D QSA layout */
     int32_t cb_mask = 0;
     if (fovea_compass_validate_tensor_view(2560, 1024, 1, FOVEA_COMPASS_DTYPE_F32, 4, 4096, 0, 1) ==
         FOVEA_KV_COMPASS_ERR_ARG) cb_mask |= 1;
@@ -343,51 +349,130 @@ int main() {
     if (fovea_compass_validate_tensor_view(2560, 2560, 1, FOVEA_COMPASS_DTYPE_F32, 4, 2560 * 4, 1, 1) ==
         FOVEA_KV_COMPASS_ERR_UNSUPPORTED) cb_mask |= 8;
     CHECK(cb_mask == 0x0F);
-    CHECK(fovea_compass_validate_tensor_view(2560, 2560, 4, FOVEA_COMPASS_DTYPE_F16, 2, 2560 * 2 + 16, 1, 0) ==
+    /* Exact dense F16 passes; padded, misaligned, short, and >INT32_MAX rows ALL fail closed in cb_eval. */
+    CHECK(fovea_compass_validate_tensor_view(2560, 2560, 4, FOVEA_COMPASS_DTYPE_F16, 2, 2560 * 2, 1, 0) ==
           FOVEA_KV_COMPASS_OK);
+    CHECK(fovea_compass_validate_tensor_view(2560, 2560, 4, FOVEA_COMPASS_DTYPE_F16, 2, 2560 * 2 + 16, 1, 0) ==
+          FOVEA_KV_COMPASS_ERR_UNSUPPORTED);
+    CHECK(fovea_compass_validate_tensor_view(2560, 2560, 4, FOVEA_COMPASS_DTYPE_F32, 4, 2560 * 4 + 2, 1, 0) ==
+          FOVEA_KV_COMPASS_ERR_UNSUPPORTED);
     CHECK(fovea_compass_validate_tensor_view(2560, 2560, 4, FOVEA_COMPASS_DTYPE_F32, 4, 2560 * 4 - 4, 1, 0) ==
           FOVEA_KV_COMPASS_ERR_UNSUPPORTED);
+    CHECK(fovea_compass_validate_tensor_view(2560, 2560, static_cast<int64_t>(INT32_MAX) + 1,
+                                             FOVEA_COMPASS_DTYPE_F32, 4, 2560 * 4, 1, 0) ==
+          FOVEA_KV_COMPASS_ERR_ARG);
+    /* 3D multi-stream QSA layout [hidden_dim, n_streams=4, n_tokens=2] */
+    CHECK(fovea_compass_validate_tensor_view_ex(8, 8, 4, 2, FOVEA_COMPASS_DTYPE_F32,
+                                                4, 8 * 4, 4 * 8 * 4, 1, 1, 0) == FOVEA_KV_COMPASS_OK);
+    CHECK(fovea_compass_validate_tensor_view_ex(8, 8, 4, 2, FOVEA_COMPASS_DTYPE_F32,
+                                                4, 8 * 4, 4 * 8 * 4 + 4, 1, 1, 0) == FOVEA_KV_COMPASS_ERR_UNSUPPORTED);
+    CHECK(fovea_compass_validate_tensor_view_ex(8, 8, 4, static_cast<int64_t>(INT32_MAX) + 1,
+                                                FOVEA_COMPASS_DTYPE_F32, 4, 8 * 4, 4 * 8 * 4, 1, 1, 0) ==
+          FOVEA_KV_COMPASS_ERR_ARG);
+
+    /* Multi-stream QSA reduction parity: 2-token 1-call LAST_ROW == 2nd-token single-token call! */
+    {
+        constexpr int32_t S = 4;
+        constexpr int32_t T = 2;
+        std::vector<float> ms(T * S * D, 0.0f);
+        for (int32_t s = 0; s < S; ++s) {
+            for (int32_t d = 0; d < D; ++d) {
+                ms[(0 * S + s) * D + d] = seq_h[0][d] + 0.1f * static_cast<float>(s);
+                ms[(1 * S + s) * D + d] = seq_h[1][d] - 0.05f * static_cast<float>(s);
+            }
+        }
+        std::vector<float> red_last(D, 0.0f), red_tok1(D, 0.0f), red_all(T * D, 0.0f);
+        int32_t nr_last = 0, nr_tok1 = 0, nr_all = 0;
+        CHECK(fovea_compass_reduce_multistream_host(ms.data(), 0, D, S, T, 1, red_last.data(), &nr_last) ==
+              FOVEA_KV_COMPASS_OK && nr_last == 1);
+        CHECK(fovea_compass_reduce_multistream_host(ms.data() + S * D, 0, D, S, 1, 1, red_tok1.data(), &nr_tok1) ==
+              FOVEA_KV_COMPASS_OK && nr_tok1 == 1);
+        CHECK(fovea_compass_reduce_multistream_host(ms.data(), 0, D, S, T, 0, red_all.data(), &nr_all) ==
+              FOVEA_KV_COMPASS_OK && nr_all == T);
+        std::vector<float> z_1call(P), z_split(P), z_mean(P);
+        CHECK(fovea_kv_compass_eval_host(c, red_last.data(), nr_last, FOVEA_KV_COMPASS_POOL_LAST_ROW, &hit) ==
+              FOVEA_KV_COMPASS_OK);
+        CHECK(fovea_kv_compass_copy_last_z_f32(c, z_1call.data()) == FOVEA_KV_COMPASS_OK);
+        CHECK(fovea_kv_compass_eval_host(c, red_tok1.data(), nr_tok1, FOVEA_KV_COMPASS_POOL_LAST_ROW, &hit) ==
+              FOVEA_KV_COMPASS_OK);
+        CHECK(fovea_kv_compass_copy_last_z_f32(c, z_split.data()) == FOVEA_KV_COMPASS_OK);
+        for (int32_t k = 0; k < P; ++k) CHECK(z_1call[k] == z_split[k]);
+
+        std::vector<float> exp_mean(D, 0.0f);
+        for (int32_t d = 0; d < D; ++d) exp_mean[d] = 0.5f * (red_all[d] + red_all[D + d]);
+        const auto z_exp_mean = ref_project(wpk, zero_bias, exp_mean, D, P);
+        CHECK(fovea_kv_compass_eval_host(c, red_all.data(), nr_all, FOVEA_KV_COMPASS_POOL_MEAN_ALL, &hit) ==
+              FOVEA_KV_COMPASS_OK);
+        CHECK(fovea_kv_compass_copy_last_z_f32(c, z_mean.data()) == FOVEA_KV_COMPASS_OK);
+        for (int32_t k = 0; k < P; ++k) CHECK(std::fabs(static_cast<double>(z_mean[k]) - z_exp_mean[k]) < 1e-5);
+    }
+
+    /* Misaligned row_stride_bytes rejected by public strided API */
+    CHECK(fovea_kv_compass_eval_host_strided(
+              c, rows_f16.data(), 1, 1, D * sizeof(uint16_t) + 1u,
+              FOVEA_KV_COMPASS_POOL_LAST_ROW, &hit) == FOVEA_KV_COMPASS_ERR_ARG);
 
     fovea_kv_compass_destroy(c);
 
-    /* 6. Optional live CPU attachment smoke test when FOVEA_KV_TEST_MODEL is set */
-    const char *model_path = std::getenv("FOVEA_KV_TEST_MODEL");
-    if (model_path && model_path[0] != '\0') {
+    /* 6. Optional live CPU attachment + 1-call vs 2-call split parity tests */
+    auto check_live_split_parity = [&](const char *path) -> int {
         fovea_kv_config_t cfg{};
         fovea_kv_config_default(&cfg);
-        cfg.model_path = model_path;
+        cfg.model_path = path;
         cfg.n_ctx = 512;
         cfg.band1_pool_cap = 64;
         cfg.band1_max_slots = 4;
         cfg.ngl = 0;
         cfg.threads = 4;
-        cfg.enable_taps = false; /* Keep AUTO Flash Attention mode! */
+        cfg.enable_taps = false;
         fovea_kv_t *kv = nullptr;
         char err[512]{};
         CHECK(fovea_kv_open(&cfg, &kv, err, sizeof(err)) == FOVEA_KV_OK);
         fovea_kv_model_info_t mi{};
         CHECK(fovea_kv_model_info(kv, &mi) == FOVEA_KV_OK);
         CHECK(mi.open_nvidia_fds == 0);
-        fovea_kv_compass_t *lc = fovea_kv_compass_create(static_cast<int32_t>(mi.n_embd), 16, 8, 8);
+        const int32_t tap_layer = (mi.n_layer > 2u) ? 1 : 0;
+        fovea_kv_compass_t *lc = fovea_kv_compass_create(static_cast<int32_t>(mi.n_embd), 8, 8, 8);
         CHECK(lc != nullptr);
-        std::vector<uint16_t> lw(static_cast<size_t>(16) * mi.n_embd, f32_to_f16(0.01f));
-        std::vector<uint16_t> ll(static_cast<size_t>(2) * 16, f32_to_f16(0.25f));
+        std::vector<uint16_t> lw(static_cast<size_t>(8) * mi.n_embd, 0u);
+        for (size_t k = 0; k < 8u; ++k) {
+            for (size_t d = 0; d < mi.n_embd; ++d) {
+                const float v = std::sin(static_cast<float>((k + 1u) * 131u + d * 17u)) * 0.05f;
+                lw[k * mi.n_embd + d] = f32_to_f16(v);
+            }
+        }
+        std::vector<uint16_t> ll(static_cast<size_t>(2) * 8, f32_to_f16(0.25f));
         const uint32_t lids[2] = {101, 202};
         const uint8_t lkinds[2] = {FOVEA_KV_LM_ACTION, FOVEA_KV_LM_TOPIC};
         CHECK(fovea_kv_compass_load_wpk_f16(lc, lw.data(), nullptr) == FOVEA_KV_COMPASS_OK);
         CHECK(fovea_kv_compass_upload_landmarks_f16(lc, 2, ll.data(), lids, lkinds) == FOVEA_KV_COMPASS_OK);
-        CHECK(fovea_kv_attach_compass(kv, lc, 2, FOVEA_KV_COMPASS_POOL_LAST_ROW,
+        CHECK(fovea_kv_attach_compass(kv, lc, tap_layer, FOVEA_KV_COMPASS_POOL_LAST_ROW,
                                       FOVEA_KV_COMPASS_SYNC_IMMEDIATE) == FOVEA_KV_OK);
-        uint32_t kva = 0;
-        CHECK(fovea_kv_stream_begin(kv, "Hello compass.", &kva) == FOVEA_KV_OK);
+        uint32_t kva = 0, app_n = 0;
+        CHECK(fovea_kv_stream_begin(kv, "Hello world", &kva) == FOVEA_KV_OK);
         fovea_kv_compass_hit_t lhit{};
         CHECK(fovea_kv_last_compass_hit(kv, &lhit) == FOVEA_KV_OK);
         CHECK(lhit.seq >= 1u && lhit.n_active == 2u && lhit.action_id == 101u && lhit.topic_id == 202u);
+        std::vector<float> z_full(8, 0.0f), z_split(8, 0.0f);
+        CHECK(fovea_kv_compass_copy_last_z_f32(lc, z_full.data()) == FOVEA_KV_COMPASS_OK);
+
+        CHECK(fovea_kv_stream_reset(kv) == FOVEA_KV_OK);
+        CHECK(fovea_kv_stream_begin(kv, "Hello", &kva) == FOVEA_KV_OK);
+        CHECK(fovea_kv_stream_append(kv, " world", &app_n, &kva) == FOVEA_KV_OK);
+        CHECK(fovea_kv_compass_copy_last_z_f32(lc, z_split.data()) == FOVEA_KV_COMPASS_OK);
+        for (int k = 0; k < 8; ++k) CHECK(std::fabs(z_full[k] - z_split[k]) == 0.0f);
+
         CHECK(fovea_kv_detach_compass(kv) == FOVEA_KV_OK);
         CHECK(fovea_kv_last_compass_hit(kv, &lhit) == FOVEA_KV_ERR_NOT_INITIALIZED);
         fovea_kv_close(kv);
         fovea_kv_compass_destroy(lc);
-    }
+        return 0;
+    };
+
+    const char *model_path = std::getenv("FOVEA_KV_TEST_MODEL");
+    if (model_path && model_path[0] != '\0') CHECK(check_live_split_parity(model_path) == 0);
+    const char *qsa_path = std::getenv("FOVEA_KV_TEST_QSA");
+    if (qsa_path && qsa_path[0] != '\0') CHECK(check_live_split_parity(qsa_path) == 0);
 
     CHECK(count_nvidia_fds() == 0);
     std::printf("PASS compass_cpu_test (cuda_compiled=%d, open_nvidia_fds=0)\n",

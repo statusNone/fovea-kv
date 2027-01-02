@@ -1082,6 +1082,7 @@ struct TapContext {
     fovea_kv_compass_t     *compass = nullptr;
     fovea_kv_compass_hit_t *compass_pinned_hit = nullptr;
     fovea_kv_compass_hit_t  last_compass_hit{};
+    std::vector<float>      compass_ms_buf;
     bool    compass_enabled = false;
     bool    compass_expect_device = false;
     bool    compass_seen = false;
@@ -1610,9 +1611,10 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                 const int32_t dtype_tag = (t->type == GGML_TYPE_F32) ? FOVEA_COMPASS_DTYPE_F32
                     : (t->type == GGML_TYPE_F16) ? FOVEA_COMPASS_DTYPE_F16 : -1;
                 const bool on_host = (!t->buffer || ggml_backend_buffer_is_host(t->buffer));
-                const int32_t vrc = fovea_compass_validate_tensor_view(
-                    st->compass_hidden_dim, t->ne[0], t->ne[1], dtype_tag,
+                const int32_t vrc = fovea_compass_validate_tensor_view_ex(
+                    st->compass_hidden_dim, t->ne[0], t->ne[1], t->ne[2], dtype_tag,
                     static_cast<size_t>(t->nb[0]), static_cast<size_t>(t->nb[1]),
+                    static_cast<size_t>(t->nb[2]), st->multi_stream ? 1 : 0,
                     on_host ? 1 : 0, st->compass_expect_device ? 1 : 0);
                 if (vrc != FOVEA_KV_COMPASS_OK || !t->data) {
                     st->compass_rc = (vrc != FOVEA_KV_COMPASS_OK) ? vrc : FOVEA_KV_COMPASS_ERR_ARG;
@@ -1621,7 +1623,28 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                 }
                 const int32_t is_f16 = (dtype_tag == FOVEA_COMPASS_DTYPE_F16) ? 1 : 0;
                 int32_t crc = FOVEA_KV_COMPASS_OK;
-                if (on_host) {
+                if (st->multi_stream) {
+                    if (!on_host) {
+                        st->compass_rc = FOVEA_KV_COMPASS_ERR_UNSUPPORTED;
+                        st->set_cb_error("multi-stream GPU l_last compass reduction not supported");
+                        return false;
+                    }
+                    const int32_t n_streams = static_cast<int32_t>(t->ne[1]);
+                    const int32_t n_tokens  = static_cast<int32_t>(t->ne[2]);
+                    const int32_t only_last = (st->compass_pool_mode == FOVEA_KV_COMPASS_POOL_LAST_ROW) ? 1 : 0;
+                    const int32_t out_cap   = only_last ? 1 : n_tokens;
+                    st->compass_ms_buf.resize(static_cast<size_t>(out_cap) * static_cast<size_t>(st->compass_hidden_dim));
+                    int32_t reduced_rows = 0;
+                    crc = fovea_compass_reduce_multistream_host(
+                        t->data, is_f16, st->compass_hidden_dim, n_streams, n_tokens,
+                        only_last, st->compass_ms_buf.data(), &reduced_rows);
+                    if (crc == FOVEA_KV_COMPASS_OK) {
+                        crc = fovea_kv_compass_eval_host_strided(
+                            st->compass, st->compass_ms_buf.data(), 0, reduced_rows,
+                            static_cast<size_t>(st->compass_hidden_dim) * sizeof(float),
+                            st->compass_pool_mode, &st->last_compass_hit);
+                    }
+                } else if (on_host) {
                     crc = fovea_kv_compass_eval_host_strided(
                         st->compass, t->data, is_f16,
                         static_cast<int32_t>(t->ne[1]), static_cast<size_t>(t->nb[1]),
@@ -2690,9 +2713,13 @@ struct fovea_kv_handle {
                 const llama_pos p = start_pos + static_cast<llama_pos>(off + i);
                 (void)llama_batch_ext_set_pos(batch, idx, &p);
                 // Qwen4 prunes the final residual to requested output rows.
-                // Mean-pooling that layer needs every row in every microbatch.
-                const bool final_mean = do_wsig_mean && tap.multi_stream &&
-                                        (resolved_wsig_layer + 1 == n_layer || tap.sweep);
+                // Mean-pooling that layer (for W_sig or Compass MEAN_ALL) needs every row.
+                const bool compass_final_mean = tap.compass_enabled &&
+                                                tap.compass_pool_mode == FOVEA_KV_COMPASS_POOL_MEAN_ALL &&
+                                                tap.compass_tap_layer + 1 == static_cast<int32_t>(n_layer);
+                const bool final_mean = tap.multi_stream &&
+                                        ((do_wsig_mean && (resolved_wsig_layer + 1 == n_layer || tap.sweep)) ||
+                                         compass_final_mean);
                 const bool want_out = final_mean || (is_last && want_last_logits && i + 1u == chunk);
                 (void)llama_batch_ext_set_output_logits(batch, idx, want_out);
             }
@@ -6245,9 +6272,14 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_attach_compass(fovea_kv_t *h,
     const bool expect_device = (h->ngl > 0);
     if (expect_device && !fovea_kv_compass_cuda_compiled())
         return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "CUDA compass kernels not compiled for GPU handle");
+    if (expect_device && h->tap.multi_stream)
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "multi-stream GPU l_last compass reduction not supported; use CPU mode");
     FOVEA_C_TRY
     if (h->tap.compass) {
-        (void)fovea_kv_compass_wait(h->tap.compass, nullptr);
+        const int32_t wrc = fovea_kv_compass_wait(h->tap.compass, nullptr);
+        if (wrc != FOVEA_KV_COMPASS_OK) {
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, fovea_kv_compass_last_error());
+        }
     }
     if (expect_device && !h->tap.compass_pinned_hit) {
         if (fovea_kv_compass_alloc_pinned_hit(&h->tap.compass_pinned_hit) != FOVEA_KV_COMPASS_OK) {
@@ -6271,7 +6303,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_attach_compass(fovea_kv_t *h,
 FOVEA_KV_API fovea_kv_status_t fovea_kv_detach_compass(fovea_kv_t *h) {
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (h->tap.compass) {
-        (void)fovea_kv_compass_wait(h->tap.compass, nullptr);
+        const int32_t wrc = fovea_kv_compass_wait(h->tap.compass, nullptr);
+        if (wrc != FOVEA_KV_COMPASS_OK) {
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, fovea_kv_compass_last_error());
+        }
     }
     h->tap.compass_enabled       = false;
     h->tap.compass               = nullptr;

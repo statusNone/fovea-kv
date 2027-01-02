@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr int32_t kMaxHiddenDim = 16384;
+constexpr int32_t kMaxHiddenDim = 8192; /* <= 32 KiB dynamic smem, fits default 48 KiB limit */
 constexpr int32_t kMaxProjDim   = 512;
 constexpr int32_t kMaxLandmarks = 65536;
 constexpr int32_t kTopK         = static_cast<int32_t>(FOVEA_KV_COMPASS_TOP_K);
@@ -219,7 +219,7 @@ FOVEA_KV_COMPASS_API fovea_kv_compass_t *fovea_kv_compass_create(
         proj_dim <= 0 || proj_dim > kMaxProjDim || (proj_dim & 1) != 0 ||
         max_landmarks <= 0 || max_landmarks > kMaxLandmarks ||
         top_k != kTopK) {
-        set_err("invalid compass dimensions (hidden_dim even 2..16384, proj_dim even 2..512, max_landmarks 1..65536, top_k == 8)");
+        set_err("invalid compass dimensions (hidden_dim even 2..8192, proj_dim even 2..512, max_landmarks 1..65536, top_k == 8)");
         return nullptr;
     }
     fovea_kv_compass_t *c = new (std::nothrow) fovea_kv_compass_t();
@@ -400,7 +400,12 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_update_slot_f16(
     }
 #ifdef FOVEA_KV_WITH_CUDA
     if (ctx->cuda && !ctx->cuda_dirty_lm && !ctx->cuda_dirty_hub) {
-        return fovea_compass_cuda_sync_slot(ctx, slot);
+        const int32_t src_rc = fovea_compass_cuda_sync_slot(ctx, slot);
+        if (src_rc != FOVEA_KV_COMPASS_OK) {
+            ctx->cuda_dirty_lm  = 1;
+            ctx->cuda_dirty_hub = 1;
+        }
+        return src_rc;
     }
 #endif
     ctx->cuda_dirty_lm  = 1;
@@ -514,8 +519,8 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_host_strided(
     }
     const size_t elem_b = is_f16 ? sizeof(uint16_t) : sizeof(float);
     const size_t vec_b  = static_cast<size_t>(ctx->hidden_dim) * elem_b;
-    if (row_stride_bytes != 0u && row_stride_bytes < vec_b) {
-        set_err("row_stride_bytes smaller than dense row width");
+    if (row_stride_bytes != 0u && (row_stride_bytes < vec_b || (row_stride_bytes % elem_b) != 0u)) {
+        set_err("row_stride_bytes must be >= dense row width and element-aligned");
         return FOVEA_KV_COMPASS_ERR_ARG;
     }
     const size_t stride = (row_stride_bytes > 0u) ? row_stride_bytes : vec_b;
@@ -648,6 +653,7 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_eval_host_strided(
 
     const uint64_t next_seq = ++ctx->seq;
     write_hit(&ctx->last_hit, top, next_seq, static_cast<uint32_t>(ctx->n_active));
+    ctx->last_hit_valid = 1;
     std::memcpy(out_hit, &ctx->last_hit, sizeof(fovea_kv_compass_hit_t));
     return FOVEA_KV_COMPASS_OK;
 }
@@ -695,6 +701,10 @@ FOVEA_KV_COMPASS_API int32_t fovea_kv_compass_wait(
     }
 #endif
     if (h_out_pinned) {
+        if (!ctx->last_hit_valid) {
+            set_err("no completed compass hit available");
+            return FOVEA_KV_COMPASS_ERR_STATE;
+        }
         std::memcpy(h_out_pinned, &ctx->last_hit, sizeof(fovea_kv_compass_hit_t));
     }
     return FOVEA_KV_COMPASS_OK;

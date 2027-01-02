@@ -129,3 +129,36 @@ class V24Tests(unittest.TestCase):
         self.assertEqual(lg["loop_idx"], 3)
         self.assertTrue(lg["valid"])
         self.assertAlmostEqual(lg["delta_3_2"], 0.65, places=5)
+
+    def test_compass_immutable_dims_and_attachment_safety(self):
+        with self.assertRaises(ValueError):
+            FoveaCompass(8194, 2, 4, 8)
+        with self.assertRaises(ValueError):
+            FoveaCompass(True, 2, 4, 8)
+        with FoveaCompass(4, 2, 8, 8) as c:
+            with self.assertRaises(AttributeError):
+                c.hidden_dim = 16
+            with self.assertRaises(AttributeError):
+                c.proj_dim = 16
+            with self.assertRaises(AttributeError):
+                c.max_landmarks = 16
+
+        model = os.environ.get("FOVEA_KV_TEST_MODEL")
+        if model:
+            with FoveaKVDirect(model, n_ctx=512, band1_pool_cap=64, ngl=0, threads=4, enable_taps=False) as kv:
+                dim = kv.model_info()["n_embd"]
+                c1 = FoveaCompass(dim, 8, 8, 8)
+                c_bad = FoveaCompass(dim + 2, 8, 8, 8)
+                kv.attach_compass(c1, 1)
+                # Cannot close while attached!
+                with self.assertRaises(FoveaKVError):
+                    c1.close()
+                # Failed replacement must keep c1 attached and alive!
+                with self.assertRaises(FoveaKVError):
+                    kv.attach_compass(c_bad, 1)
+                self.assertTrue(c1._is_attached())
+                self.assertIs(kv._compass, c1)
+                c_bad.close()
+                kv.detach_compass()
+                self.assertFalse(c1._is_attached())
+                c1.close()

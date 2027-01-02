@@ -926,6 +926,7 @@ fn page_meta_from_raw(raw: &sys::fovea_kv_page_meta_t) -> PageMeta {
 
 pub struct FoveaKv {
     handle: *mut sys::fovea_kv_handle,
+    compass: Option<FoveaCompass>,
 }
 
 impl FoveaKv {
@@ -1002,7 +1003,7 @@ impl FoveaKv {
                 message: msg,
             });
         }
-        Ok(Self { handle })
+        Ok(Self { handle, compass: None })
     }
 
     pub fn backend_caps(&self) -> u64 {
@@ -1405,9 +1406,16 @@ impl FoveaKv {
 impl Drop for FoveaKv {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            if self.compass.is_some() {
+                unsafe {
+                    let _ = sys::fovea_kv_detach_compass(self.handle);
+                }
+            }
             unsafe { sys::fovea_kv_close(self.handle) };
             self.handle = ptr::null_mut();
         }
+        // Drop owned compass strictly after detach/close.
+        let _ = self.compass.take();
     }
 }
 
@@ -1475,8 +1483,10 @@ impl PackCalibration {
 
     pub fn save_toml(&self, path: &str) -> Result<(), FoveaKvError> {
         let path_c = to_cstring(path)?;
-        let pid_b = self.pack_id.as_bytes();
-        let sha_b = self.model_sha256.as_bytes();
+        let pid_c = to_cstring(&self.pack_id)?;
+        let sha_c = to_cstring(&self.model_sha256)?;
+        let pid_b = pid_c.as_bytes();
+        let sha_b = sha_c.as_bytes();
         if pid_b.len() >= FOVEA_KV_PACK_ID_MAX || sha_b.len() >= FOVEA_KV_SHA256_HEX_LEN {
             return Err(FoveaKvError {
                 status: Status::InvalidArg,
@@ -1507,6 +1517,7 @@ impl PackCalibration {
     }
 }
 
+#[derive(Debug)]
 pub struct FoveaCompass {
     handle: *mut sys::fovea_kv_compass_handle,
     hidden_dim: usize,
@@ -1545,20 +1556,36 @@ impl FoveaCompass {
         }
     }
 
+    fn checked_i32(val: usize, name: &str) -> Result<i32, BackendError> {
+        i32::try_from(val).map_err(|_| BackendError {
+            code: -1,
+            message: format!("{name} exceeds i32::MAX"),
+        })
+    }
+
     pub fn new(
         hidden_dim: usize,
         proj_dim: usize,
         max_landmarks: usize,
         top_k: usize,
     ) -> Result<Self, BackendError> {
-        let h = unsafe {
-            sys::fovea_kv_compass_create(
-                hidden_dim as i32,
-                proj_dim as i32,
-                max_landmarks as i32,
-                top_k as i32,
-            )
-        };
+        let h_i32 = Self::checked_i32(hidden_dim, "hidden_dim")?;
+        let p_i32 = Self::checked_i32(proj_dim, "proj_dim")?;
+        let m_i32 = Self::checked_i32(max_landmarks, "max_landmarks")?;
+        let k_i32 = Self::checked_i32(top_k, "top_k")?;
+        if !(2..=8192).contains(&h_i32)
+            || (h_i32 & 1) != 0
+            || !(2..=512).contains(&p_i32)
+            || (p_i32 & 1) != 0
+            || !(1..=65536).contains(&m_i32)
+            || k_i32 != 8
+        {
+            return Err(BackendError {
+                code: -1,
+                message: "invalid compass dimensions (hidden_dim even 2..=8192, proj_dim even 2..=512, max_landmarks 1..=65536, top_k == 8)".to_owned(),
+            });
+        }
+        let h = unsafe { sys::fovea_kv_compass_create(h_i32, p_i32, m_i32, k_i32) };
         if h.is_null() {
             return Err(BackendError {
                 code: -1,
@@ -1567,9 +1594,9 @@ impl FoveaCompass {
         }
         Ok(Self {
             handle: h,
-            hidden_dim,
-            proj_dim,
-            max_landmarks,
+            hidden_dim: h_i32 as usize,
+            proj_dim: p_i32 as usize,
+            max_landmarks: m_i32 as usize,
         })
     }
 
@@ -1578,7 +1605,11 @@ impl FoveaCompass {
         wpk_f16: &[u16],
         bias_f32: Option<&[f32]>,
     ) -> Result<(), BackendError> {
-        if wpk_f16.len() != self.proj_dim * self.hidden_dim {
+        let expected = self.proj_dim.checked_mul(self.hidden_dim).ok_or_else(|| BackendError {
+            code: -1,
+            message: "wpk_f16 dimension overflow".to_owned(),
+        })?;
+        if wpk_f16.len() != expected {
             return Err(BackendError {
                 code: -1,
                 message: "wpk_f16 length mismatch".to_owned(),
@@ -1608,10 +1639,12 @@ impl FoveaCompass {
         kinds: &[u8],
     ) -> Result<(), BackendError> {
         let count = ids.len();
-        if count > self.max_landmarks
-            || kinds.len() != count
-            || l_unit_f16.len() != count * self.proj_dim
-        {
+        let count_i32 = Self::checked_i32(count, "landmark count")?;
+        let expected = count.checked_mul(self.proj_dim).ok_or_else(|| BackendError {
+            code: -1,
+            message: "landmark buffer length overflow".to_owned(),
+        })?;
+        if count > self.max_landmarks || kinds.len() != count || l_unit_f16.len() != expected {
             return Err(BackendError {
                 code: -1,
                 message: "landmark upload slice length mismatch".to_owned(),
@@ -1623,7 +1656,7 @@ impl FoveaCompass {
         Self::check(unsafe {
             sys::fovea_kv_compass_upload_landmarks_f16(
                 self.handle,
-                count as i32,
+                count_i32,
                 l_ptr,
                 id_ptr,
                 k_ptr,
@@ -1638,6 +1671,7 @@ impl FoveaCompass {
         kind: u8,
         vec_unit_f16: &[u16],
     ) -> Result<(), BackendError> {
+        let slot_i32 = Self::checked_i32(slot, "slot")?;
         if vec_unit_f16.len() != self.proj_dim {
             return Err(BackendError {
                 code: -1,
@@ -1647,7 +1681,7 @@ impl FoveaCompass {
         Self::check(unsafe {
             sys::fovea_kv_compass_update_slot_f16(
                 self.handle,
-                slot as i32,
+                slot_i32,
                 id,
                 kind,
                 vec_unit_f16.as_ptr(),
@@ -1668,11 +1702,12 @@ impl FoveaCompass {
         hub_bias: &[f32],
         lambda_hub: f32,
     ) -> Result<(), BackendError> {
+        let count_i32 = Self::checked_i32(hub_bias.len(), "hub_bias count")?;
         let ptr = if hub_bias.is_empty() { ptr::null() } else { hub_bias.as_ptr() };
         Self::check(unsafe {
             sys::fovea_kv_compass_upload_hub_bias_f32(
                 self.handle,
-                hub_bias.len() as i32,
+                count_i32,
                 ptr,
                 lambda_hub,
             )
@@ -1689,7 +1724,12 @@ impl FoveaCompass {
         n_rows: usize,
         pool_mode: i32,
     ) -> Result<CompassHit, BackendError> {
-        if n_rows == 0 || hidden_f32.len() < n_rows * self.hidden_dim {
+        let n_rows_i32 = Self::checked_i32(n_rows, "n_rows")?;
+        let expected = n_rows.checked_mul(self.hidden_dim).ok_or_else(|| BackendError {
+            code: -1,
+            message: "hidden_f32 length overflow".to_owned(),
+        })?;
+        if n_rows == 0 || hidden_f32.len() < expected {
             return Err(BackendError {
                 code: -1,
                 message: "hidden_f32 shorter than n_rows * hidden_dim".to_owned(),
@@ -1700,7 +1740,7 @@ impl FoveaCompass {
             sys::fovea_kv_compass_eval_host(
                 self.handle,
                 hidden_f32.as_ptr(),
-                n_rows as i32,
+                n_rows_i32,
                 pool_mode,
                 &mut hit,
             )
@@ -1741,16 +1781,17 @@ impl FoveaKv {
         Ok(out)
     }
 
-    /// Attach a `FoveaCompass` to observe `l_out-<tap_layer>`.
-    /// Caller must keep `compass` alive until `detach_compass()` or `Drop` of `self`.
+    /// Transfer ownership of `compass` into this `FoveaKv` handle to observe `l_out-<tap_layer>`.
+    /// Returns any previously attached compass only after native commit succeeds.
+    /// On error, returns `(err, compass)` while leaving any previously attached compass intact.
     pub fn attach_compass(
         &mut self,
-        compass: &mut FoveaCompass,
+        compass: FoveaCompass,
         tap_layer: i32,
         pool_mode: i32,
         sync_mode: i32,
-    ) -> Result<(), BackendError> {
-        self.check_backend(unsafe {
+    ) -> Result<Option<FoveaCompass>, (BackendError, FoveaCompass)> {
+        let rc = unsafe {
             sys::fovea_kv_attach_compass(
                 self.handle,
                 compass.handle,
@@ -1758,11 +1799,27 @@ impl FoveaKv {
                 pool_mode,
                 sync_mode,
             )
-        })
+        };
+        if rc != 0 {
+            let err = self.check_backend(rc).unwrap_err();
+            return Err((err, compass));
+        }
+        Ok(self.compass.replace(compass))
     }
 
-    pub fn detach_compass(&mut self) -> Result<(), BackendError> {
-        self.check_backend(unsafe { sys::fovea_kv_detach_compass(self.handle) })
+    /// Detach and return the currently owned `FoveaCompass`, if any.
+    /// On error, ownership remains inside `self`.
+    pub fn detach_compass(&mut self) -> Result<Option<FoveaCompass>, BackendError> {
+        self.check_backend(unsafe { sys::fovea_kv_detach_compass(self.handle) })?;
+        Ok(self.compass.take())
+    }
+
+    pub fn compass(&self) -> Option<&FoveaCompass> {
+        self.compass.as_ref()
+    }
+
+    pub fn compass_mut(&mut self) -> Option<&mut FoveaCompass> {
+        self.compass.as_mut()
     }
 
     pub fn last_compass_hit(&mut self) -> Result<CompassHit, BackendError> {

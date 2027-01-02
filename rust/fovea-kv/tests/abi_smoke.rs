@@ -104,11 +104,13 @@ fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
     if kva0 == 0 {
         return Err("stream_begin returned kv_active=0".into());
     }
-    let mut gcfg = GenConfig::default();
-    gcfg.max_tokens = 24;
-    gcfg.stop_seqs = vec!["</tool_call>".to_string()];
-    gcfg.force_text = Some("<tool_call>{\"id\":\"rust_fg\"}</tool_call>TRAIL".to_string());
-    gcfg.capture_eplh = false;
+    let gcfg = GenConfig {
+        max_tokens: 24,
+        stop_seqs: vec!["</tool_call>".to_string()],
+        force_text: Some("<tool_call>{\"id\":\"rust_fg\"}</tool_call>TRAIL".to_string()),
+        capture_eplh: false,
+        ..Default::default()
+    };
 
     let r1 = kv.stream_generate(&gcfg)?;
     if r1.stop_reason != StopReason::StopSeq || r1.matched_stop.as_deref() != Some("</tool_call>") {
@@ -126,10 +128,12 @@ fn rust_abi_live_cpu_smoke() -> Result<(), Box<dyn std::error::Error>> {
         return Err("stream_append accounting mismatch".into());
     }
 
-    let mut gcfg2 = GenConfig::default();
-    gcfg2.max_tokens = 4;
-    gcfg2.capture_eplh = false;
-    gcfg2.capture_wsig = false;
+    let gcfg2 = GenConfig {
+        max_tokens: 4,
+        capture_eplh: false,
+        capture_wsig: false,
+        ..Default::default()
+    };
     let r2 = kv.stream_generate(&gcfg2)?;
     if r2.token_ids.is_empty() {
         return Err("continuation generated 0 tokens".into());
@@ -192,12 +196,14 @@ fn rust_v1_0_1_empty_pool_shadow_sinks_gaze_parity() -> Result<(), Box<dyn std::
     }
     let _ = kv_seq.stream_begin(prompt)?;
     let lg_seq = kv_seq.get_logits()?;
-    let mut gcfg = GenConfig::default();
-    gcfg.max_tokens = 4;
-    gcfg.temperature = 0.0;
-    gcfg.capture_gaze = true;
-    gcfg.capture_wsig = true;
-    gcfg.capture_eplh = false;
+    let gcfg = GenConfig {
+        max_tokens: 4,
+        temperature: 0.0,
+        capture_gaze: true,
+        capture_wsig: true,
+        capture_eplh: false,
+        ..Default::default()
+    };
     let r_seq = kv_seq.stream_generate(&gcfg)?;
     if (r_seq.gaze_mass_sum - 1.0).abs() > 1e-4 || r_seq.gaze_pad_mass.abs() > 1e-6 {
         return Err(format!(

@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -132,22 +133,59 @@ static bool parse_toml_basic_string(const char *p, const char *end, char *dst, s
     return check_trailing_comment_or_ws(p, end);
 }
 
+static bool is_valid_utf8_doc(const char *s, size_t n) {
+    size_t i = 0u;
+    while (i < n) {
+        const unsigned char c0 = (unsigned char)s[i];
+        if (c0 < 0x20u && c0 != '\n' && c0 != '\r' && c0 != '\t') return false;
+        if (c0 == 0x7Fu) return false;
+        if (c0 <= 0x7Fu) {
+            ++i;
+        } else if (c0 >= 0xC2u && c0 <= 0xDFu) {
+            if (i + 1u >= n || (((unsigned char)s[i + 1u]) & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if (c0 >= 0xE0u && c0 <= 0xEFu) {
+            if (i + 2u >= n) return false;
+            const unsigned char c1 = (unsigned char)s[i + 1u];
+            const unsigned char c2 = (unsigned char)s[i + 2u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            if (c0 == 0xE0u && c1 < 0xA0u) return false;
+            if (c0 == 0xEDu && c1 >= 0xA0u) return false;
+            i += 3u;
+        } else if (c0 >= 0xF0u && c0 <= 0xF4u) {
+            if (i + 3u >= n) return false;
+            const unsigned char c1 = (unsigned char)s[i + 1u];
+            const unsigned char c2 = (unsigned char)s[i + 2u];
+            const unsigned char c3 = (unsigned char)s[i + 3u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            if (c0 == 0xF0u && c1 < 0x90u) return false;
+            if (c0 == 0xF4u && c1 > 0x8Fu) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_toml_strict_double(const char *p, const char *end, double *out_val) {
     p = skip_ws(p, end);
     if (p >= end) return false;
-    /* Reject leading whitespace already skipped; copy up to ws or '#' and verify strict float syntax. */
     const char *tok = p;
     while (p < end && *p != ' ' && *p != '\t' && *p != '#') ++p;
     const size_t len = (size_t)(p - tok);
     if (len == 0u || len >= 64u) return false;
     if (!check_trailing_comment_or_ws(p, end)) return false;
 
-    /* Strict numeric grammar: [+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)? (no NaN, Inf, hex, underscores). */
+    /* Strict TOML numeric grammar: no NaN, Inf, hex, underscores, or leading zeros
+     * (reject 01, -01, 00.5; allow 0, 0.5, -0.5, 0e0, representable subnormals). */
     size_t i = 0u;
     if (tok[i] == '+' || tok[i] == '-') ++i;
+    size_t int_start = i;
     size_t int_digits = 0u;
     while (i < len && tok[i] >= '0' && tok[i] <= '9') { ++i; ++int_digits; }
     if (int_digits == 0u) return false;
+    if (int_digits > 1u && tok[int_start] == '0') return false;
     if (i < len && tok[i] == '.') {
         ++i;
         size_t frac_digits = 0u;
@@ -166,10 +204,21 @@ static bool parse_toml_strict_double(const char *p, const char *end, double *out
     char buf[64];
     memcpy(buf, tok, len);
     buf[len] = '\0';
+
+    locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!c_loc) return false;
+    locale_t prev_loc = uselocale(c_loc);
     errno = 0;
     char *ep = NULL;
     const double v = strtod(buf, &ep);
-    if (errno == ERANGE || ep != buf + len || !isfinite(v)) return false;
+    const int saved_errno = errno;
+    uselocale(prev_loc);
+    freelocale(c_loc);
+
+    if (ep != buf + len || !isfinite(v)) return false;
+    /* strtod_l sets ERANGE on representable subnormals (e.g. DBL_TRUE_MIN, nonzero)
+     * as well as true underflow to 0.0; reject only true underflow/overflow. */
+    if (saved_errno == ERANGE && v == 0.0) return false;
     *out_val = v;
     return true;
 }
@@ -238,7 +287,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_load_pack_cal_toml(const char *path, fov
         free(buf);
         return FOVEA_KV_ERR_IO;
     }
-    if (memchr(buf, '\0', fsz) != NULL) {
+    if (memchr(buf, '\0', fsz) != NULL || !is_valid_utf8_doc(buf, fsz)) {
         free(buf);
         return FOVEA_KV_ERR_CORRUPT;
     }
@@ -351,6 +400,9 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_save_pack_cal_toml(const char *path, con
     esc_pack[esc_pos] = '\0';
 
     char content[2048];
+    locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (!c_loc) return FOVEA_KV_ERR_INTERNAL;
+    locale_t prev_loc = uselocale(c_loc);
     const int written = snprintf(
         content, sizeof(content),
         "[pack_calibration]\n"
@@ -370,6 +422,8 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_save_pack_cal_toml(const char *path, con
         cal->tau_void,
         cal->ema_alpha,
         cal->hub_lambda);
+    uselocale(prev_loc);
+    freelocale(c_loc);
     if (written <= 0 || (size_t)written >= sizeof(content)) {
         return FOVEA_KV_ERR_INTERNAL;
     }

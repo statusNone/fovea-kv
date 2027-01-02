@@ -76,19 +76,21 @@ callback must serialize its immutable page while preserving the live stream.
 
 `fovea_kv_backend_v1_t` retains `FOVEA_KV_BACKEND_ABI_V1` and accepts legacy
 v2.3.x vtables (`struct_size == FOVEA_KV_BACKEND_V1_V23_SIZE`) unmodified.
-Two optional trailing callbacks extend looped models (see
-[fovea_kv_backend.h](../include/fovea_kv_backend.h)):
+Two optional trailing callbacks in [include/fovea_kv.h](../include/fovea_kv.h)
+(using types from [include/fovea_kv_backend.h](../include/fovea_kv_backend.h))
+extend looped models:
 
-- `set_clock_policy(ctx, const fovea_kv_clock_policy_t *policy)` paired with
-  `FOVEA_KV_CAP_CLAMPED_CLOCK` (bit 9, replaying in-distribution conditioning
-  past factory max `k`, e.g., `clamped_d6`/`clamped_d8`) and
+- `int32_t (*set_clock_policy)(void *ctx, const fovea_kv_clock_policy_t *policy);`
+  paired with `FOVEA_KV_CAP_CLAMPED_CLOCK` (bit 9, replaying in-distribution
+  conditioning past factory max `k`, e.g., `clamped_d6`/`clamped_d8`) and
   `FOVEA_KV_CAP_EARLY_LANDING` (bit 10, on-demand `cond(k, k)` early landing,
   e.g., `spoof_r2_c44`). Exposed via `fovea_kv_set_clock_policy`.
-- `read_loop_gaze(ctx, int32_t loop_idx, fovea_kv_loop_gaze_t *out)` reporting
-  per-loop Band-1 gaze mass, `delta_3_1_lag2`, `delta_3_2`, and `p1_top_prob`
-  for pre-Token-0 cousin-mount gating. Exposed via `fovea_kv_read_loop_gaze`,
-  which validates finiteness and probability bounds (`[0, 1]`) and zeroes `*out`
-  on error.
+- `int32_t (*read_loop_gaze)(void *ctx, int32_t loop_idx, fovea_kv_loop_gaze_t *out);`
+  reporting per-loop Band-1 gaze mass, `delta_3_1_lag2`, `delta_3_2`, and
+  `p1_top_prob` for pre-Token-0 cousin-mount gating. Exposed via
+  `fovea_kv_read_loop_gaze`, which zeroes `*out` on every error path (when
+  `out != NULL`), verifies `out->loop_idx == loop_idx`, and checks finiteness
+  and `[0, 1]` bounds on `band1_mass` and `p1_top_prob`.
 
 Legacy v2.3.x backends return `FOVEA_KV_ERR_UNSUPPORTED` for both calls.
 Backends advertising either clock capability bit without supplying

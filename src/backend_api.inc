@@ -369,10 +369,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_set_clock_policy(fovea_kv_t *h,
 FOVEA_KV_API fovea_kv_status_t fovea_kv_read_loop_gaze(fovea_kv_t *h,
                                                        int32_t loop_idx,
                                                        fovea_kv_loop_gaze_t *out) {
+    if (out) std::memset(out, 0, sizeof(*out));
     if (!h) return FOVEA_KV_ERR_INVALID_ARG;
     if (!out || loop_idx < 0)
         return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid loop_gaze arguments");
-    std::memset(out, 0, sizeof(*out));
     if (!h->backend || !h->backend->api.read_loop_gaze)
         return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend has no read_loop_gaze callback");
     auto &b = *h->backend;
@@ -384,7 +384,10 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_read_loop_gaze(fovea_kv_t *h,
         : FOVEA_KV_ERR_INTERNAL;
     if (st != FOVEA_KV_OK)
         return h->backend_status(st);
-    if (!std::isfinite(tmp.band1_mass) || tmp.band1_mass < 0.0f ||
+    if (tmp.loop_idx != loop_idx) {
+        return h->fail_cstr(FOVEA_KV_ERR_CORRUPT, "loop gaze index mismatch");
+    }
+    if (!std::isfinite(tmp.band1_mass) || tmp.band1_mass < 0.0f || tmp.band1_mass > 1.0f ||
         !std::isfinite(tmp.delta_3_1_lag2) ||
         !std::isfinite(tmp.delta_3_2) ||
         !std::isfinite(tmp.p1_top_prob) || tmp.p1_top_prob < 0.0f || tmp.p1_top_prob > 1.0f) {

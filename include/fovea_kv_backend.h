@@ -28,14 +28,14 @@
 extern "C" {
 #endif
 
-/* Additive v2.4.0 capability bits (appended above v2.3.2 bits 0..8). */
+/* Additive v2.4.0 capability bits (appended above v2.3.x bits 0..8). */
 #define FOVEA_KV_CAP_CLAMPED_CLOCK (UINT64_C(1) << 9)
 #define FOVEA_KV_CAP_EARLY_LANDING (UINT64_C(1) << 10)
 
 #define FOVEA_KV_PACK_ID_MAX       128u
 #define FOVEA_KV_CAL_SHA256_LEN    65u
 
-/* Looped-model clock conditioning mode (Item #380 Dory 2.0 findings). */
+/* Looped-model clock conditioning mode for elastic-depth models. */
 typedef enum fovea_kv_clock_mode {
     FOVEA_KV_CLOCK_NATIVE     = 0, /* Factory loop schedule cond(visit, k) */
     FOVEA_KV_CLOCK_CLAMPED    = 1, /* Replay in-distribution cond(visit/k, k/4) past factory max k */
@@ -60,7 +60,7 @@ typedef struct fovea_kv_loop_gaze {
 } fovea_kv_loop_gaze_t;
 
 /* Per-pack calibration envelope (<pack>.cal.toml, [pack_calibration]).
- * Item #380 proved tau_gaze is NOT a single spine-universal scalar across packs. */
+ * Cross-corpus transfer studies show tau_gaze is pack-specific rather than universal. */
 typedef struct fovea_kv_pack_cal {
     char   pack_id[FOVEA_KV_PACK_ID_MAX];
     char   model_sha256[FOVEA_KV_CAL_SHA256_LEN];

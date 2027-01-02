@@ -22,6 +22,9 @@ typedef struct {
   int32_t clock_calls;
   fovea_kv_clock_policy_t last_policy;
   int32_t emit_nan;
+  int32_t emit_oob_mass;
+  int32_t emit_oob_prob;
+  int32_t emit_wrong_idx;
 } MockV24;
 
 static fovea_kv_status_t m_describe(void *ctx, fovea_kv_model_info_t *m, fovea_kv_arch_info_t *a) {
@@ -66,11 +69,11 @@ static int32_t m_set_clock(void *ctx, const fovea_kv_clock_policy_t *policy) {
 
 static int32_t m_read_loop_gaze(void *ctx, int32_t loop_idx, fovea_kv_loop_gaze_t *out) {
   MockV24 *m = (MockV24 *)ctx;
-  out->loop_idx = loop_idx;
-  out->band1_mass = m->emit_nan ? NAN : 0.3139f;
+  out->loop_idx = m->emit_wrong_idx ? (loop_idx + 1) : loop_idx;
+  out->band1_mass = m->emit_nan ? NAN : (m->emit_oob_mass ? 1.25f : 0.3139f);
   out->delta_3_1_lag2 = 0.2587f;
   out->delta_3_2 = 0.6480f;
-  out->p1_top_prob = 0.3593f;
+  out->p1_top_prob = m->emit_oob_prob ? 1.5f : 0.3593f;
   out->valid = 1u;
   return FOVEA_KV_OK;
 }
@@ -170,10 +173,25 @@ int main(void) {
   CHECK(fabsf(lg.delta_3_1_lag2 - 0.2587f) < 1e-6f);
   CHECK(fabsf(lg.delta_3_2 - 0.6480f) < 1e-6f);
   CHECK(fabsf(lg.p1_top_prob - 0.3593f) < 1e-6f);
+  /* Zero-on-error checks: NULL handle, negative index, OOB mass/prob, mismatched loop_idx */
+  lg.valid = 99u; lg.band1_mass = 0.5f;
+  CHECK(fovea_kv_read_loop_gaze(NULL, 0, &lg) == FOVEA_KV_ERR_INVALID_ARG);
+  CHECK(lg.valid == 0u && lg.band1_mass == 0.0f);
+  lg.valid = 99u; lg.band1_mass = 0.5f;
   CHECK(fovea_kv_read_loop_gaze(h, -1, &lg) == FOVEA_KV_ERR_INVALID_ARG);
+  CHECK(lg.valid == 0u && lg.band1_mass == 0.0f);
   mock.emit_nan = 1;
   CHECK(fovea_kv_read_loop_gaze(h, 3, &lg) == FOVEA_KV_ERR_NONFINITE);
   CHECK(lg.valid == 0u && lg.band1_mass == 0.0f);
+  mock.emit_nan = 0; mock.emit_oob_mass = 1;
+  CHECK(fovea_kv_read_loop_gaze(h, 3, &lg) == FOVEA_KV_ERR_NONFINITE);
+  CHECK(lg.valid == 0u && lg.band1_mass == 0.0f);
+  mock.emit_oob_mass = 0; mock.emit_oob_prob = 1;
+  CHECK(fovea_kv_read_loop_gaze(h, 3, &lg) == FOVEA_KV_ERR_NONFINITE);
+  CHECK(lg.valid == 0u && lg.p1_top_prob == 0.0f);
+  mock.emit_oob_prob = 0; mock.emit_wrong_idx = 1;
+  CHECK(fovea_kv_read_loop_gaze(h, 3, &lg) == FOVEA_KV_ERR_CORRUPT);
+  CHECK(lg.valid == 0u && lg.loop_idx == 0);
 
   fovea_kv_close(h);
   printf("PASS backend_v24_abi_test\n");

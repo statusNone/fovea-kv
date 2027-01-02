@@ -78,6 +78,14 @@ fn pack_cal_toml_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let loaded = PackCalibration::load_toml(&path_s)?;
     let _ = std::fs::remove_file(&path);
     assert_eq!(cal, loaded);
+    let mut bad_nul = cal.clone();
+    bad_nul.pack_id = "bad\0id".to_owned();
+    assert!(bad_nul.save_toml(&path_s).is_err());
+    let mut bad_sha_nul = cal;
+    bad_sha_nul.model_sha256 = "cc74\x0000".to_owned();
+    assert!(bad_sha_nul.save_toml(&path_s).is_err());
+    assert!(FoveaCompass::new(8194, 4, 8, 8).is_err());
+    assert!(FoveaCompass::new((i32::MAX as usize) + 2, 4, 8, 8).is_err());
     Ok(())
 }
 
@@ -159,7 +167,7 @@ fn backend_v24_clock_policy_and_loop_gaze() -> Result<(), Box<dyn std::error::Er
         struct_size: std::mem::size_of::<sys::fovea_kv_backend_v1_t>(),
         abi_version: FOVEA_KV_BACKEND_ABI_V1,
         capabilities: FOVEA_KV_CAP_PAGE_TABLE | FOVEA_KV_CAP_CLAMPED_CLOCK | FOVEA_KV_CAP_EARLY_LANDING,
-        name: b"rust-v24\0".as_ptr() as *const std::os::raw::c_char,
+        name: c"rust-v24".as_ptr(),
         destroy: None,
         last_error: None,
         describe: Some(describe),
@@ -194,5 +202,13 @@ fn backend_v24_clock_policy_and_loop_gaze() -> Result<(), Box<dyn std::error::Er
     assert_eq!(lg.loop_idx, 3);
     assert_eq!(lg.valid, 1);
     assert!((lg.delta_3_2 - 0.6).abs() < 1e-6);
+
+    // Safe ownership check: failed attach returns the compass cleanly without losing ownership.
+    let c = FoveaCompass::new(8, 2, 4, 8)?;
+    let (err, returned_c) = kv
+        .attach_compass(c, 0, FOVEA_KV_COMPASS_POOL_LAST_ROW, 1)
+        .unwrap_err();
+    assert_eq!(err.code, fovea_kv::FOVEA_KV_ERR_UNSUPPORTED);
+    drop(returned_c);
     Ok(())
 }
