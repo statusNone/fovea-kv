@@ -372,4 +372,16 @@ if(BUILD_TESTING)
     add_test(NAME backend_v24_abi COMMAND backend_v24_abi_test)
     set_tests_properties(backend_v24_abi PROPERTIES ENVIRONMENT
         "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+
+    if(_FOVEA_HAVE_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(compass_gpu_stage2_test tests/compass_gpu_stage2_test.cu)
+        target_include_directories(compass_gpu_stage2_test PRIVATE
+            ${CMAKE_SOURCE_DIR}/include ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
+        target_compile_definitions(compass_gpu_stage2_test PRIVATE FOVEA_KV_WITH_CUDA=1)
+        set_target_properties(compass_gpu_stage2_test PROPERTIES CUDA_ARCHITECTURES "${FOVEA_KV_CUDA_ARCH}")
+        target_compile_options(compass_gpu_stage2_test PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=-Wall,-Wextra,-Werror>)
+        target_link_libraries(compass_gpu_stage2_test PRIVATE
+            fovea_kv CUDA::cudart ${LLAMA_LIB} ${GGML_BASE_LIB} ${CMAKE_DL_LIBS} m)
+    endif()
 endif()

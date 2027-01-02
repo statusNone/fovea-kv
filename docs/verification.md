@@ -19,10 +19,30 @@ Across all six A100 benchmark rows (`4K`, `16K`, `32K` on both models), strict c
 - **Prototype EMA+CSLS benchmark (`OCC-4B-Q6_K`, `8×256` tokens):** `Arm D ASYNC` (`EMA α=0.15, CSLS λ=1.0`) ran at `47.4898 tok/s` vs `Arm 0` `47.6237 tok/s` (`-0.2812%`), `cb=45.520 µs/tok` (`13.76×` faster than `626.433 µs/tok` CPU PCIe tap), isolated `two_kernel` p50 `39.936 µs` (`+0.128 µs` for both EMA + CSLS), `0/6` register spills on `sm_89`.
 - **v2.4.0 production hardening:** (1) CSLS `hub_bias` restricted strictly to `FOVEA_KV_LM_TOPIC` in both GPU scan kernels and CPU scan, plus automatic clearing on slot creation/kind transitions; (2) fail-closed strict-dense `cb_eval` validation (`0x0F` bitmask + aligned 3D multi-stream QSA `l_last-` reduction) with per-chunk `compass_rc` and `compass_seen` checks; (3) post-launch `stream_dirty` tracking, ordered mirror publication via `ev_mirror_ready`, cleared borrowed hit pointers with separate enqueue-eligibility tracking, immediate per-kernel launch error checks, and `hidden_dim <= 8192` (`32,800 B` max dynamic smem; `37,808 B` max total fused smem).
 
-### Stage-2 Live GPU Verification Slot (`PENDING`)
+### Stage-2 Live GPU Verification (RTX 4050 `sm_89`)
 
-- Stage 1 runs `100%` CPU-only (`CUDA_VISIBLE_DEVICES=""`, `open_nvidia_fds=0`) with compile-only `nvcc -arch=sm_89 -Xptxas=-v` verification (`0` spills, `0` RPATH).
-- **Stage-2 TODO (RTX 4050 idle):** live `fovea_kv_compass_eval_device_ptr` parity vs CPU host path (`96×1,024`), unwaited 2-stream EMA+CSLS stress test, `fovea_kv_attach_compass` with `enable_taps=false` confirming `FLASH_ATTN_EXT > 0`, `SOFT_MAX == 0`, and `0.0` logit parity, plus end-to-end throughput check.
+Executed live on `NVIDIA GeForce RTX 4050 Laptop GPU` (`sm_89`, `5,822 MiB` CUDA-reported / `6,141 MiB` total VRAM, `20` SMs, `0.00 CU`) via [compass_gpu_stage2_test.cu](../tests/compass_gpu_stage2_test.cu) against the shipped `libfovea_kv.so` (`0` RPATH/RUNPATH, `75` strictly `fovea_kv_*`-prefixed exports, `0` `assert`/`abort`/`setrlimit` imports, `4/4` kernels with `0` register spills: `stage2_scan_topk` 71 reg / 272 B stack / 5,040 B static smem, `fused_single_launch` 40 reg / 192 B stack / 5,008 B static smem, `stage1_wpk` 37 reg / 0 B stack, `mean_pool_rows` 40 reg / 0 B stack).
+
+- **Check A — GPU vs CPU Compass parity (`D = 2,560`, `P = 256`, `N = 1,024`, `96` queries × `1,024` slots, poisoned non-`TOPIC` `hub_bias`):**
+  - `raw_two_f16`: `cos_err = 5.840e-13`, `score_err = 2.384e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `raw_two_f32`: `cos_err = 4.569e-13`, `score_err = 1.937e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `raw_fused_f16`: `cos_err = 5.840e-13`, `score_err = 2.384e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `ema_csls_two_f16` (`α = 0.15, λ = 1.0`): `cos_err = 3.268e-13`, `score_err = 1.937e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `ema_csls_two_f32` (`α = 0.15, λ = 1.0`): `cos_err = 3.104e-13`, `score_err = 1.788e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `ema_csls_fus_f16` (`α = 0.15, λ = 1.0`): `cos_err = 3.268e-13`, `score_err = 1.937e-07`, `96/96` Top-1, `96/96` Top-8, `96/96` channels.
+  - `TOPIC -> ACTION -> TOPIC` slot kind-transition `hub_bias` clearing on GPU: passed (`action_id=10` unaffected by poison, `topic_id` flips `21 -> 20` at `1.0000` after clearing).
+  - Post-GPU `eval_host` EMA pull parity passed on all EMA arms.
+- **Check B — Unwaited 2-stream cross-stream ordering stress (`D = 2,560`, `P = 256`, `N = 1,024`):**
+  - `raw_2stream`: `32/32` pairs (`max_cos = 5.145e-13`), 64-step unwaited burst (`burst_cos = 3.597e-13`), mid-flight slot update visible on next cross-stream eval (`PASS`).
+  - `ema_csls_2stream`: `32/32` pairs (`max_cos = 2.632e-13`), 64-step unwaited burst (`burst_cos = 6.195e-14`), mid-flight slot update visible on next cross-stream eval (`PASS`).
+- **Check C — Live Auto Flash Attention & greedy logit parity (`ngl = 99`, `enable_taps = false`, `N = 1,024`, `α = 0.15, λ = 1.0`, `ASYNC_NONBLOCKING`):**
+  - `Qwen3-0.6B-Q8_0.gguf` (`l_out-14`, `open_nvidia_fds = 21`, `1,620.9 MiB` used): `FLASH_ATTN_EXT = 28 (gpu = 28)`, `SOFT_MAX = 0` (clean and Compass-attached); `2×32` greedy parity **`0.000000` max abs logit error**, **`64/64` token match**.
+  - `OCC-4B-Q6_K.gguf` (`l_out-10`, `open_nvidia_fds = 21`, `4,982.9–4,988.9 MiB` used): `FLASH_ATTN_EXT = 8 (gpu = 8)`, `SOFT_MAX = 0` (clean and Compass-attached); `8×64` greedy parity **`0.000000` max abs logit error**, **`512/512` token match**.
+- **Check D — Live `OCC-4B-Q6_K.gguf` `N = 1,024` ABBA throughput benchmark (`l_out-10`, `enable_taps = false`, `4×128` ABBA, `1,016` tokens/arm):**
+  - Run 1 (full suite): clean `47.1775 tok/s` (`21,535.70 ms`) vs Compass `46.4711 tok/s` (`21,863.06 ms`), **`-1.4973%`** delta (`peak 71.25 °C`, `4,989 MiB` VRAM).
+  - Run 2 (clock-logged standalone): clean `47.4295 tok/s` (`21,421.25 ms`) vs Compass `46.7356 tok/s` (`21,739.32 ms`), **`-1.4631%`** delta (`peak 70.45 °C`, `avg 2,577 MHz` / `peak 2,655 MHz`, `peak 73.7 W`, `4,987 MiB` VRAM).
+  - Diagnostic breakdown: isolated `two_kernel` `eval_device_ptr` `ASYNC_NONBLOCKING` (`ext_stream=0`) measured `p50 = 16.33 µs` / `p95 = 17.16 µs` (`SYNC_IMMEDIATE`: `p50 = 59.47 µs`); `noop_ask_l10` (`ggml-cuda` graph-split barrier at `l_out-10` alone, zero Compass call) accounted for `-0.543%` (`47.1795 -> 46.9231 tok/s`, `+115.8 µs/tok`), with the remaining `~-0.9%` coming from the `d_snap` `ev_read_done` sync plus concurrent `1.76 MiB` scan contention against layers `11–31` on the 20-SM RTX 4050 (so end-to-end shipped overhead measures `~1.46%–1.50%`, above the `< 1.0%` target seen in the standalone prototype run).
+- **Stage-1 baseline:** CPU-only verification (`CUDA_VISIBLE_DEVICES=""`, `open_nvidia_fds = 0`) remains required alongside Stage 2 for both CUDA-ON and `-DFOVEA_KV_ENABLE_CUDA=OFF` builds.
 
 ## Flash Attention in v2.3.2
 
