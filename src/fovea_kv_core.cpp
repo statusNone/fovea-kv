@@ -2398,9 +2398,18 @@ struct fovea_kv_handle {
     void cleanup() noexcept {
         if (tap.compass) {
             (void)fovea_kv_compass_wait(tap.compass, nullptr);
+#ifdef FOVEA_KV_WITH_CUDA
+            /* Terminal close: retire any borrowed pinned-hit pointer even if wait failed. */
+            fovea_compass_cuda_clear_pending_host(tap.compass);
+#endif
             tap.compass = nullptr;
         }
-        tap.compass_enabled = false;
+        tap.compass_enabled       = false;
+        tap.compass_tap_layer     = -1;
+        tap.compass_hidden_dim    = 0;
+        tap.compass_expect_device = false;
+        tap.compass_seen          = false;
+        tap.compass_rc            = FOVEA_KV_COMPASS_OK;
         if (tap.compass_pinned_hit) {
             fovea_kv_compass_free_pinned_hit(tap.compass_pinned_hit);
             tap.compass_pinned_hit = nullptr;
@@ -2712,14 +2721,14 @@ struct fovea_kv_handle {
                 }
                 const llama_pos p = start_pos + static_cast<llama_pos>(off + i);
                 (void)llama_batch_ext_set_pos(batch, idx, &p);
-                // Qwen4 prunes the final residual to requested output rows.
-                // Mean-pooling that layer (for W_sig or Compass MEAN_ALL) needs every row.
+                // Stock llama.cpp may prune the final residual to requested output rows.
+                // Mean-pooling that layer (for multi-stream W_sig or Compass MEAN_ALL) needs every row.
                 const bool compass_final_mean = tap.compass_enabled &&
                                                 tap.compass_pool_mode == FOVEA_KV_COMPASS_POOL_MEAN_ALL &&
                                                 tap.compass_tap_layer + 1 == static_cast<int32_t>(n_layer);
-                const bool final_mean = tap.multi_stream &&
-                                        ((do_wsig_mean && (resolved_wsig_layer + 1 == n_layer || tap.sweep)) ||
-                                         compass_final_mean);
+                const bool final_mean = compass_final_mean ||
+                                        (tap.multi_stream && do_wsig_mean &&
+                                         (resolved_wsig_layer + 1 == n_layer || tap.sweep));
                 const bool want_out = final_mean || (is_last && want_last_logits && i + 1u == chunk);
                 (void)llama_batch_ext_set_output_logits(batch, idx, want_out);
             }

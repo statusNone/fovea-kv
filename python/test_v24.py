@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+import copy
 import ctypes
 import math
 import os
@@ -142,10 +143,42 @@ class V24Tests(unittest.TestCase):
                 c.proj_dim = 16
             with self.assertRaises(AttributeError):
                 c.max_landmarks = 16
+            with self.assertRaises(TypeError):
+                copy.copy(c)
+            with self.assertRaises(TypeError):
+                copy.deepcopy(c)
+
+        table = BackendV1()
+        table.struct_size = ctypes.sizeof(table)
+        table.abi_version = FOVEA_KV_BACKEND_ABI_V1
+        table.capabilities = FOVEA_KV_CAP_PAGE_TABLE
+        table.name = b"py-copy-guard"
+        functions = dict(BackendV1._fields_)
+
+        def describe(_, model, arch):
+            model.contents.n_layer = arch.contents.n_layer = 2
+            model.contents.n_embd = 8
+            model.contents.vocab_size = 16
+            return 0
+
+        table.describe = functions["describe"](describe)
+        for field in ("tokenize", "detokenize", "encode", "release_page", "page_bytes",
+                      "mount", "unmount", "clear", "reset", "forward", "sample"):
+            setattr(table, field, functions[field](lambda *_: 0))
+
+        with FoveaKVDirect("", backend=table, backend_ctx=ctypes.c_void_p(1)) as kv_mock:
+            with self.assertRaises(TypeError):
+                copy.copy(kv_mock)
+            with self.assertRaises(TypeError):
+                copy.deepcopy(kv_mock)
 
         model = os.environ.get("FOVEA_KV_TEST_MODEL")
         if model:
             with FoveaKVDirect(model, n_ctx=512, band1_pool_cap=64, ngl=0, threads=4, enable_taps=False) as kv:
+                with self.assertRaises(TypeError):
+                    copy.copy(kv)
+                with self.assertRaises(TypeError):
+                    copy.deepcopy(kv)
                 dim = kv.model_info()["n_embd"]
                 c1 = FoveaCompass(dim, 8, 8, 8)
                 c_bad = FoveaCompass(dim + 2, 8, 8, 8)

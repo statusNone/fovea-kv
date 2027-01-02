@@ -709,6 +709,12 @@ class FoveaCompass:
             msg = self._lib.fovea_kv_compass_last_error()
             raise FoveaKVError(rc, msg.decode("utf-8", errors="replace") if msg else "compass error")
 
+    def __copy__(self) -> Any:
+        raise TypeError("native handle cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("native handle cannot be copied")
+
     def __enter__(self) -> "FoveaCompass":
         return self
 
@@ -985,6 +991,12 @@ class FoveaKVDirect:
             msg_b = self._lib.fovea_kv_last_error(self._h)
             msg = msg_b.decode("utf-8", errors="replace") if msg_b else "error"
             raise FoveaKVError(st, msg)
+
+    def __copy__(self) -> Any:
+        raise TypeError("native handle cannot be copied")
+
+    def __deepcopy__(self, memo: Any) -> Any:
+        raise TypeError("native handle cannot be copied")
 
     def __enter__(self) -> "FoveaKVDirect":
         return self

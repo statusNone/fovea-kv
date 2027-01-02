@@ -19,9 +19,10 @@
  *     activated, its kind changes, or its kind is non-TOPIC.
  *   - Upload zeroes unused tail [count..max_landmarks) and masks FOVEA_KV_LM_EMPTY
  *     and FOVEA_KV_COMPASS_INVALID_ID from ranking on both CPU and GPU.
- *   - Dimensions: hidden_dim even in [2, 8192] (keeps dynamic shared memory <= 32 KiB,
- *     inside the universal 48 KiB block limit with zero opt-in), proj_dim even in
- *     [2, 512], max_landmarks in [1, 65536], top_k == 8.
+ *   - Dimensions: hidden_dim even in [2, 8192] (requires at most 32,800 B dynamic
+ *     shared memory — (8192 + 8) * 4 B — and <= 37,808 B total with fused static
+ *     storage, inside the universal 48 KiB block limit with zero opt-in), proj_dim
+ *     even in [2, 512], max_landmarks in [1, 65536], top_k == 8.
  *   - Thread safety: single-owner context (serialize concurrent calls externally).
  */
 #ifndef FOVEA_KV_COMPASS_H

@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr int32_t kMaxHiddenDim = 8192; /* <= 32 KiB dynamic smem, fits default 48 KiB limit */
+constexpr int32_t kMaxHiddenDim = 8192; /* 32,800 B max dynamic smem ((8192 + 8) * 4), fits default 48 KiB limit */
 constexpr int32_t kMaxProjDim   = 512;
 constexpr int32_t kMaxLandmarks = 65536;
 constexpr int32_t kTopK         = static_cast<int32_t>(FOVEA_KV_COMPASS_TOP_K);

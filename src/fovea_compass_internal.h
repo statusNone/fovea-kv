@@ -193,6 +193,7 @@ int32_t fovea_compass_internal_hidden_dim(const fovea_kv_compass_t *ctx);
 void    fovea_compass_cuda_destroy(fovea_kv_compass_t *ctx);
 size_t  fovea_compass_cuda_vram_bytes(const fovea_kv_compass_t *ctx);
 int32_t fovea_compass_cuda_wait(fovea_kv_compass_t *ctx, fovea_kv_compass_hit_t *h_out_pinned);
+void    fovea_compass_cuda_clear_pending_host(fovea_kv_compass_t *ctx);
 int32_t fovea_compass_cuda_reset_ema(fovea_kv_compass_t *ctx, void *cuda_stream_opt);
 int32_t fovea_compass_cuda_sync_slot(fovea_kv_compass_t *ctx, int32_t slot);
 int32_t fovea_compass_cuda_sync_scalars(fovea_kv_compass_t *ctx);

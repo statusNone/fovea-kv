@@ -191,6 +191,7 @@ fn backend_v24_clock_policy_and_loop_gaze() -> Result<(), Box<dyn std::error::Er
     };
     let cfg = Config::new("");
     let mut kv = unsafe { FoveaKv::with_backend(&cfg, &table, (&mut last_loops as *mut u32).cast()) }?;
+    assert!(kv.compass_mut().is_none());
     kv.set_clock_policy(&ClockPolicy {
         mode: ClockMode::Clamped,
         total_loops: 8,
@@ -210,5 +211,40 @@ fn backend_v24_clock_policy_and_loop_gaze() -> Result<(), Box<dyn std::error::Er
         .unwrap_err();
     assert_eq!(err.code, fovea_kv::FOVEA_KV_ERR_UNSUPPORTED);
     drop(returned_c);
+
+    // Ensure AttachedCompassMut exposes safe mutations & dimension getters without &mut FoveaCompass.
+    fn _exercise_view(view: &mut fovea_kv::AttachedCompassMut<'_>) -> Result<(), fovea_kv::BackendError> {
+        let _ = (view.hidden_dim(), view.proj_dim(), view.max_landmarks(), view.top_k());
+        view.set_ema(0.5)?;
+        view.reset_ema()?;
+        view.set_hub_lambda(0.25)?;
+        Ok(())
+    }
+    if let Ok(model_path) = std::env::var("FOVEA_KV_TEST_MODEL") {
+        if !model_path.is_empty() {
+            let mut mcfg = Config::new(&model_path);
+            mcfg.n_ctx = 512;
+            mcfg.band1_pool_cap = 64;
+            mcfg.ngl = 0;
+            mcfg.threads = 4;
+            mcfg.enable_taps = false;
+            let mut live = FoveaKv::open(&mcfg)?;
+            let dim = live.model_info()?.n_embd as usize;
+            let lc = FoveaCompass::new(dim, 8, 8, 8)?;
+            assert!(live.attach_compass(lc, 1, FOVEA_KV_COMPASS_POOL_LAST_ROW, 1).unwrap().is_none());
+            {
+                let mut view = live.compass_mut().expect("attached compass view");
+                assert_eq!(view.hidden_dim(), dim);
+                assert_eq!(view.proj_dim(), 8);
+                assert_eq!(view.max_landmarks(), 8);
+                assert_eq!(view.top_k(), 8);
+                _exercise_view(&mut view)?;
+            }
+            let detached = live.detach_compass()?.expect("detached compass");
+            assert_eq!(detached.hidden_dim(), dim);
+        }
+    } else {
+        let _ = _exercise_view;
+    }
     Ok(())
 }

@@ -679,7 +679,8 @@ struct fovea_compass_cuda_state {
     uint32_t   *d_retire_cnt = nullptr;
     fovea_kv_compass_hit_t *d_hit            = nullptr;
     fovea_kv_compass_hit_t *h_pinned         = nullptr;
-    fovea_kv_compass_hit_t *pending_dst_host = nullptr; /* Valid ONLY while async D2H is in flight */
+    fovea_kv_compass_hit_t *pending_dst_host = nullptr; /* Valid ONLY when pending_hit_enqueued == true */
+    bool         pending_hit_enqueued = false;          /* True ONLY after D2H copy + ev_done record succeed */
 
     cudaStream_t own_stream       = nullptr;
     cudaStream_t last_eval_stream = nullptr;
@@ -883,6 +884,8 @@ void fovea_compass_cuda_destroy(fovea_kv_compass_t *ctx) {
         (void)cudaEventSynchronize(cs->ev_done);
     }
     if (cs->own_stream) (void)cudaStreamSynchronize(cs->own_stream);
+    cs->pending_dst_host     = nullptr;
+    cs->pending_hit_enqueued = false;
     if (cs->ev_mirror_ready) (void)cudaEventDestroy(cs->ev_mirror_ready);
     if (cs->ev_done) (void)cudaEventDestroy(cs->ev_done);
     if (cs->ev_read_done) (void)cudaEventDestroy(cs->ev_read_done);
@@ -911,13 +914,21 @@ size_t fovea_compass_cuda_vram_bytes(const fovea_kv_compass_t *ctx) {
     return (ctx && ctx->cuda) ? ctx->cuda->vram_bytes : 0u;
 }
 
+void fovea_compass_cuda_clear_pending_host(fovea_kv_compass_t *ctx) {
+    if (!ctx || !ctx->cuda) return;
+    ctx->cuda->pending_dst_host     = nullptr;
+    ctx->cuda->pending_hit_enqueued = false;
+}
+
 int32_t fovea_compass_cuda_wait(fovea_kv_compass_t *ctx, fovea_kv_compass_hit_t *h_out_pinned) {
     auto *cs = ctx->cuda;
     if (!cs) return FOVEA_KV_COMPASS_OK;
     if (cs->stream_dirty && cs->last_eval_stream) {
         const cudaError_t err = cudaStreamSynchronize(cs->last_eval_stream);
         if (err != cudaSuccess) {
-            ctx->last_hit_valid = 0;
+            cs->pending_dst_host     = nullptr;
+            cs->pending_hit_enqueued = false;
+            ctx->last_hit_valid      = 0;
             set_cuda_err("wait dirty stream sync", err);
             return FOVEA_KV_COMPASS_ERR_CUDA;
         }
@@ -927,20 +938,26 @@ int32_t fovea_compass_cuda_wait(fovea_kv_compass_t *ctx, fovea_kv_compass_hit_t 
     } else if (cs->has_ev_done && cs->ev_done) {
         const cudaError_t err = cudaEventSynchronize(cs->ev_done);
         if (err != cudaSuccess) {
-            cs->stream_dirty    = 1;
-            ctx->last_hit_valid = 0;
+            cs->stream_dirty         = 1;
+            cs->pending_dst_host     = nullptr;
+            cs->pending_hit_enqueued = false;
+            ctx->last_hit_valid      = 0;
             set_cuda_err("wait cudaEventSynchronize", err);
             return FOVEA_KV_COMPASS_ERR_CUDA;
         }
         cs->pending_async = 0;
         cs->has_ev_done   = 0;
     }
-    if (cs->pending_dst_host) {
-        /* Transfer finished cleanly: copy ONCE into owned storage and drop borrowed pointer. */
+    if (cs->pending_hit_enqueued && cs->pending_dst_host) {
+        /* Transfer was enqueued AND stream/event drain succeeded: copy ONCE into owned storage. */
         fovea_kv_compass_hit_t *src = cs->pending_dst_host;
-        cs->pending_dst_host = nullptr;
+        cs->pending_dst_host     = nullptr;
+        cs->pending_hit_enqueued = false;
         std::memcpy(&ctx->last_hit, src, sizeof(fovea_kv_compass_hit_t));
         ctx->last_hit_valid = 1;
+    } else {
+        cs->pending_dst_host     = nullptr;
+        cs->pending_hit_enqueued = false;
     }
     if (h_out_pinned) {
         if (!ctx->last_hit_valid) {
@@ -954,7 +971,7 @@ int32_t fovea_compass_cuda_wait(fovea_kv_compass_t *ctx, fovea_kv_compass_hit_t 
 
 int32_t fovea_compass_cuda_reset_ema(fovea_kv_compass_t *ctx, void *cuda_stream_opt) {
     auto *cs = ctx->cuda;
-    if (cs->pending_dst_host) {
+    if (cs->pending_hit_enqueued && cs->pending_dst_host) {
         const int32_t wrc = fovea_compass_cuda_wait(ctx, nullptr);
         if (wrc != FOVEA_KV_COMPASS_OK) return wrc;
     }
@@ -962,10 +979,11 @@ int32_t fovea_compass_cuda_reset_ema(fovea_kv_compass_t *ctx, void *cuda_stream_
     const int32_t rc = order_after_prior(ctx, stream);
     if (rc != FOVEA_KV_COMPASS_OK) return rc;
 
-    cs->stream_dirty     = 1;
-    cs->has_ev_done      = 0;
-    cs->pending_dst_host = nullptr;
-    cs->last_eval_stream = stream;
+    cs->stream_dirty         = 1;
+    cs->has_ev_done          = 0;
+    cs->pending_dst_host     = nullptr;
+    cs->pending_hit_enqueued = false;
+    cs->last_eval_stream     = stream;
 
     cudaError_t err;
     if ((err = cudaMemsetAsync(cs->d_ema_init, 0, sizeof(int32_t), stream)) != cudaSuccess) {
@@ -1072,8 +1090,9 @@ int32_t fovea_compass_cuda_eval_device_ptr(
     const void *d_vec = d_hidden;
     int32_t vec_is_f16 = is_f16;
     cudaError_t err;
-    ctx->last_hit_valid  = 0;
-    cs->pending_dst_host = nullptr;
+    ctx->last_hit_valid      = 0;
+    cs->pending_dst_host     = nullptr;
+    cs->pending_hit_enqueued = false;
 
     if (pool_mode == FOVEA_KV_COMPASS_POOL_MEAN_ALL && n_rows > 1) {
         const int blocks = (ctx->hidden_dim + 255) / 256;
@@ -1137,31 +1156,38 @@ int32_t fovea_compass_cuda_eval_device_ptr(
     if (err != cudaSuccess) {
         set_cuda_err("launch_compass", err); return FOVEA_KV_COMPASS_ERR_CUDA;
     }
+    ctx->ema_on_device = 1;
 
     fovea_kv_compass_hit_t *dst_host = h_out_pinned ? h_out_pinned : cs->h_pinned;
-    cs->pending_dst_host = dst_host;
     if ((err = cudaMemcpyAsync(dst_host, cs->d_hit, sizeof(fovea_kv_compass_hit_t),
                                cudaMemcpyDeviceToHost, stream)) != cudaSuccess) {
+        /* Keep pending_dst_host == nullptr and pending_hit_enqueued == false;
+         * stream_dirty stays 1 so subsequent drains cannot publish an uncopied hit. */
         set_cuda_err("D2H hit", err); return FOVEA_KV_COMPASS_ERR_CUDA;
     }
     if ((err = cudaEventRecord(cs->ev_done, stream)) != cudaSuccess) {
         set_cuda_err("cudaEventRecord done", err); return FOVEA_KV_COMPASS_ERR_CUDA;
     }
-    cs->stream_dirty   = 0;
-    cs->has_ev_done    = 1;
-    ctx->ema_on_device = 1;
+    cs->pending_dst_host     = dst_host;
+    cs->pending_hit_enqueued = true;
+    cs->stream_dirty         = 0;
+    cs->has_ev_done          = 1;
 
     if (sync_mode == FOVEA_KV_COMPASS_SYNC_IMMEDIATE) {
         if ((err = cudaEventSynchronize(cs->ev_done)) != cudaSuccess) {
-            cs->stream_dirty    = 1;
-            ctx->last_hit_valid = 0;
+            cs->stream_dirty         = 1;
+            cs->has_ev_done          = 0;
+            cs->pending_dst_host     = nullptr;
+            cs->pending_hit_enqueued = false;
+            ctx->last_hit_valid      = 0;
             set_cuda_err("cudaEventSynchronize done", err); return FOVEA_KV_COMPASS_ERR_CUDA;
         }
-        cs->pending_async    = 0;
-        cs->has_ev_done      = 0;
-        cs->pending_dst_host = nullptr;
+        cs->pending_async        = 0;
+        cs->has_ev_done          = 0;
+        cs->pending_dst_host     = nullptr;
+        cs->pending_hit_enqueued = false;
         std::memcpy(&ctx->last_hit, dst_host, sizeof(fovea_kv_compass_hit_t));
-        ctx->last_hit_valid  = 1;
+        ctx->last_hit_valid      = 1;
     } else {
         cs->pending_async = 1;
     }

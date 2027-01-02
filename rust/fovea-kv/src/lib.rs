@@ -1600,6 +1600,22 @@ impl FoveaCompass {
         })
     }
 
+    pub fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    pub fn proj_dim(&self) -> usize {
+        self.proj_dim
+    }
+
+    pub fn max_landmarks(&self) -> usize {
+        self.max_landmarks
+    }
+
+    pub fn top_k(&self) -> usize {
+        8
+    }
+
     pub fn load_wpk_f16(
         &mut self,
         wpk_f16: &[u16],
@@ -1764,6 +1780,91 @@ impl Drop for FoveaCompass {
     }
 }
 
+/// Non-replaceable mutable view over a `FoveaCompass` owned by a `FoveaKv` handle.
+///
+/// The inner reference is private so safe Rust cannot swap or move the underlying
+/// `FoveaCompass` out from under the native handle registration.
+#[derive(Debug)]
+pub struct AttachedCompassMut<'a>(&'a mut FoveaCompass);
+
+impl AttachedCompassMut<'_> {
+    pub fn hidden_dim(&self) -> usize {
+        self.0.hidden_dim()
+    }
+
+    pub fn proj_dim(&self) -> usize {
+        self.0.proj_dim()
+    }
+
+    pub fn max_landmarks(&self) -> usize {
+        self.0.max_landmarks()
+    }
+
+    pub fn top_k(&self) -> usize {
+        self.0.top_k()
+    }
+
+    pub fn load_wpk_f16(
+        &mut self,
+        wpk_f16: &[u16],
+        bias_f32: Option<&[f32]>,
+    ) -> Result<(), BackendError> {
+        self.0.load_wpk_f16(wpk_f16, bias_f32)
+    }
+
+    pub fn upload_landmarks_f16(
+        &mut self,
+        l_unit_f16: &[u16],
+        ids: &[u32],
+        kinds: &[u8],
+    ) -> Result<(), BackendError> {
+        self.0.upload_landmarks_f16(l_unit_f16, ids, kinds)
+    }
+
+    pub fn update_slot_f16(
+        &mut self,
+        slot: usize,
+        id: u32,
+        kind: u8,
+        vec_unit_f16: &[u16],
+    ) -> Result<(), BackendError> {
+        self.0.update_slot_f16(slot, id, kind, vec_unit_f16)
+    }
+
+    pub fn set_ema(&mut self, alpha: f32) -> Result<(), BackendError> {
+        self.0.set_ema(alpha)
+    }
+
+    pub fn reset_ema(&mut self) -> Result<(), BackendError> {
+        self.0.reset_ema()
+    }
+
+    pub fn upload_hub_bias_f32(
+        &mut self,
+        hub_bias: &[f32],
+        lambda_hub: f32,
+    ) -> Result<(), BackendError> {
+        self.0.upload_hub_bias_f32(hub_bias, lambda_hub)
+    }
+
+    pub fn set_hub_lambda(&mut self, lambda_hub: f32) -> Result<(), BackendError> {
+        self.0.set_hub_lambda(lambda_hub)
+    }
+
+    pub fn eval_host(
+        &mut self,
+        hidden_f32: &[f32],
+        n_rows: usize,
+        pool_mode: i32,
+    ) -> Result<CompassHit, BackendError> {
+        self.0.eval_host(hidden_f32, n_rows, pool_mode)
+    }
+
+    pub fn copy_last_z(&self) -> Result<Vec<f32>, BackendError> {
+        self.0.copy_last_z()
+    }
+}
+
 impl FoveaKv {
     pub fn set_clock_policy(&mut self, policy: &ClockPolicy) -> Result<(), BackendError> {
         let raw = sys::fovea_kv_clock_policy_t {
@@ -1818,8 +1919,8 @@ impl FoveaKv {
         self.compass.as_ref()
     }
 
-    pub fn compass_mut(&mut self) -> Option<&mut FoveaCompass> {
-        self.compass.as_mut()
+    pub fn compass_mut(&mut self) -> Option<AttachedCompassMut<'_>> {
+        self.compass.as_mut().map(AttachedCompassMut)
     }
 
     pub fn last_compass_hit(&mut self) -> Result<CompassHit, BackendError> {
