@@ -15,31 +15,36 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backe
     *out = nullptr;
     if (!cfg || !v || !ctx)
         return backend_open_fail("null config, vtable or context");
-    if (v->struct_size != sizeof(*v))
+    if (v->struct_size != FOVEA_KV_BACKEND_V1_V23_SIZE &&
+        v->struct_size != offsetof(fovea_kv_backend_v1_t, read_loop_gaze) &&
+        v->struct_size != sizeof(*v))
         return backend_open_fail("wrong vtable struct_size");
-    if (v->abi_version != FOVEA_KV_BACKEND_ABI_V1)
+    fovea_kv_backend_v1_t table_copy{};
+    std::memcpy(&table_copy, v, v->struct_size);
+    if (table_copy.abi_version != FOVEA_KV_BACKEND_ABI_V1)
         return backend_open_fail("unsupported backend ABI");
-    if (!v->name || !*v->name)
+    if (!table_copy.name || !*table_copy.name)
         return backend_open_fail("missing backend name");
-    const uint64_t caps = v->capabilities;
-    if ((caps >> 9) || !(caps & FOVEA_KV_CAP_PAGE_TABLE))
+    const uint64_t caps = table_copy.capabilities;
+    if ((caps >> 11) || !(caps & FOVEA_KV_CAP_PAGE_TABLE))
         return backend_open_fail("invalid page capabilities");
-    if (!v->describe || !v->tokenize || !v->detokenize || !v->encode || !v->release_page ||
-        !v->page_bytes || !v->mount || !v->unmount || !v->clear || !v->reset || !v->forward ||
-        !v->sample)
+    if (!table_copy.describe || !table_copy.tokenize || !table_copy.detokenize || !table_copy.encode ||
+        !table_copy.release_page || !table_copy.page_bytes || !table_copy.mount || !table_copy.unmount ||
+        !table_copy.clear || !table_copy.reset || !table_copy.forward || !table_copy.sample)
         return backend_open_fail("missing mandatory callback");
-    if (bool(caps & FOVEA_KV_CAP_GAZE) != bool(v->gaze) ||
-        bool(caps & FOVEA_KV_CAP_WSIG_TAP) != bool(v->wsig) ||
-        ((caps & FOVEA_KV_CAP_EARLY_ABORT) && !v->wsig) ||
-        bool(caps & FOVEA_KV_CAP_CKVP_WARM) != bool(v->save_ckvp) ||
-        bool(v->save_ckvp) != bool(v->load_ckvp))
+    if (bool(caps & FOVEA_KV_CAP_GAZE) != bool(table_copy.gaze) ||
+        bool(caps & FOVEA_KV_CAP_WSIG_TAP) != bool(table_copy.wsig) ||
+        ((caps & FOVEA_KV_CAP_EARLY_ABORT) && !table_copy.wsig) ||
+        bool(caps & FOVEA_KV_CAP_CKVP_WARM) != bool(table_copy.save_ckvp) ||
+        bool(table_copy.save_ckvp) != bool(table_copy.load_ckvp) ||
+        ((caps & (FOVEA_KV_CAP_CLAMPED_CLOCK | FOVEA_KV_CAP_EARLY_LANDING)) && !table_copy.set_clock_policy))
         return backend_open_fail("capability and callbacks disagree");
     if (!cfg->n_ctx || !cfg->band1_max_slots || !cfg->band1_pool_cap)
         return backend_open_fail("invalid context or page capacity");
     try {
         auto h = std::make_unique<fovea_kv_handle>();
-        auto b = std::make_unique<BackendDriver>(*v, ctx, *cfg);
-        auto st = v->describe(ctx, &b->model, &b->arch);
+        auto b = std::make_unique<BackendDriver>(table_copy, ctx, *cfg);
+        auto st = table_copy.describe(ctx, &b->model, &b->arch);
         if (st != FOVEA_KV_OK)
             return backend_open_fail("backend describe failed", st);
         if (!b->model.n_layer || !b->model.n_embd || !b->model.vocab_size ||
@@ -58,7 +63,7 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backe
             b->model.resolved_wsig_layer >= b->model.n_layer)
             return backend_open_fail("invalid backend readout layer");
         b->logits.resize(b->model.vocab_size);
-        if (cfg->enable_taps && v->wsig) b->last_hidden.resize(b->model.n_embd);
+        if (cfg->enable_taps && table_copy.wsig) b->last_hidden.resize(b->model.n_embd);
         h->arch = b->arch;
         h->backend = std::move(b);
         h->backend->owns = true;
@@ -326,5 +331,66 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_forward_tokens(fovea_kv_t *h, const int3
     auto st = b.feed(ids, n, k);
     tx.committed = st == FOVEA_KV_OK;
     return h->backend_status(st);
+    FOVEA_C_CATCH_HANDLE(h)
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_clock_policy(fovea_kv_t *h,
+                                                         const fovea_kv_clock_policy_t *policy) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!policy) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "null clock policy");
+    if (policy->mode != FOVEA_KV_CLOCK_NATIVE &&
+        policy->mode != FOVEA_KV_CLOCK_CLAMPED &&
+        policy->mode != FOVEA_KV_CLOCK_EARLY_LAND)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid clock mode");
+    if (!policy->total_loops || policy->total_loops > 64u ||
+        !policy->cond_k || policy->cond_k > 64u)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid clock loop parameters");
+    if (policy->mode == FOVEA_KV_CLOCK_EARLY_LAND &&
+        (policy->land_at_loop == 0u || policy->land_at_loop > policy->total_loops))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid early landing loop target");
+    if (policy->mode != FOVEA_KV_CLOCK_EARLY_LAND && policy->land_at_loop > policy->total_loops)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "land_at_loop exceeds total_loops");
+    if (!h->backend || !h->backend->api.set_clock_policy)
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend has no clock policy callback");
+    auto &b = *h->backend;
+    if (policy->mode == FOVEA_KV_CLOCK_CLAMPED && !b.has(FOVEA_KV_CAP_CLAMPED_CLOCK))
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend lacks FOVEA_KV_CAP_CLAMPED_CLOCK");
+    if (policy->mode == FOVEA_KV_CLOCK_EARLY_LAND && !b.has(FOVEA_KV_CAP_EARLY_LANDING))
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend lacks FOVEA_KV_CAP_EARLY_LANDING");
+    FOVEA_C_TRY
+    const int32_t rc = b.api.set_clock_policy(b.ctx, policy);
+    const fovea_kv_status_t st = (rc >= 0 && rc <= int32_t(FOVEA_KV_ERR_UNSUPPORTED))
+        ? static_cast<fovea_kv_status_t>(rc)
+        : FOVEA_KV_ERR_INTERNAL;
+    return h->backend_status(st);
+    FOVEA_C_CATCH_HANDLE(h)
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_read_loop_gaze(fovea_kv_t *h,
+                                                       int32_t loop_idx,
+                                                       fovea_kv_loop_gaze_t *out) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!out || loop_idx < 0)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid loop_gaze arguments");
+    std::memset(out, 0, sizeof(*out));
+    if (!h->backend || !h->backend->api.read_loop_gaze)
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "backend has no read_loop_gaze callback");
+    auto &b = *h->backend;
+    FOVEA_C_TRY
+    fovea_kv_loop_gaze_t tmp{};
+    const int32_t rc = b.api.read_loop_gaze(b.ctx, loop_idx, &tmp);
+    const fovea_kv_status_t st = (rc >= 0 && rc <= int32_t(FOVEA_KV_ERR_UNSUPPORTED))
+        ? static_cast<fovea_kv_status_t>(rc)
+        : FOVEA_KV_ERR_INTERNAL;
+    if (st != FOVEA_KV_OK)
+        return h->backend_status(st);
+    if (!std::isfinite(tmp.band1_mass) || tmp.band1_mass < 0.0f ||
+        !std::isfinite(tmp.delta_3_1_lag2) ||
+        !std::isfinite(tmp.delta_3_2) ||
+        !std::isfinite(tmp.p1_top_prob) || tmp.p1_top_prob < 0.0f || tmp.p1_top_prob > 1.0f) {
+        return h->fail_cstr(FOVEA_KV_ERR_NONFINITE, "non-finite or invalid loop gaze telemetry");
+    }
+    *out = tmp;
+    return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)
 }

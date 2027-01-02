@@ -1,5 +1,29 @@
 # fovea-kv verification
 
+## v2.4.0 Stage 1 & Prior Probe Reference Metrics
+
+### 32K Auto Flash Attention Speedup (Item `#303`, A100 `sm_80`)
+
+From the frozen Item `#303` A100 `results.json` (`32,768` context, `32,704` actual prompt tokens, taps OFF vs taps ON):
+
+| Model | Prefill OFF / ON (tok/s) | Prefill Speedup | Decode OFF / ON (tok/s) | Decode Speedup | Peak VRAM (MiB) | Argmax Match | Max Abs Logit Err |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Qwen3-32B | 1,231.00 / 529.96 | **2.3228×** (`2.323×`) | 32.11 / 18.05 | **1.7789×** (`1.779×`) | 33,720 | yes | 0.209467 |
+| Qwen3-14B | 2,350.66 / 1,273.22 | **1.8462×** (`1.846×`) | 55.78 / 38.65 | **1.4432×** (`1.443×`) | 20,750 | yes | 2.080556 |
+
+Across all six `#303` rows (`4K`, `16K`, `32K` on both models), strict cross-mode parity (`<= 0.001` max abs logit error) exceeded tolerance across flash vs non-flash quantized kernels (3/3 `32B` argmax matches; 2/3 `14B` argmax matches, mismatch at `16K` with max error `2.906292`). Note: `fused_nodes_taps_off` was not recorded (`-1`) in `#303`.
+
+### Fovea Compass Specs & Audited Prototype Baseline (Items `#381` / `#387`, RTX 4050 `sm_89`)
+
+- **Field budget (`N = 1,024`, `proj_dim = 256`, `hidden_dim = 2,560`):** `W_PK` `[256, 2560]` FP16 (`1.2500 MiB`) + centering bias `[256]` FP32 (`1 KiB`) + landmarks `[1024, 256]` FP16 (`0.5000 MiB`) + IDs/kinds (`0.0049 MiB`) + EMA `[256]` FP32 (`1 KiB`) + CSLS `hub_bias` `[1024]` FP32 (`4 KiB`) = **`1.7607 MiB`** (`7.3%` of `24.0 MiB` L2 cache).
+- **Prototype `#387` (`OCC-4B-Q6_K`, `8×256` tokens):** `Arm D ASYNC` (`EMA α=0.15, CSLS λ=1.0`) ran at `47.4898 tok/s` vs `Arm 0` `47.6237 tok/s` (`-0.2812%`), `cb=45.520 µs/tok` (`13.76×` faster than `626.433 µs/tok` CPU PCIe tap), isolated `two_kernel` p50 `39.936 µs` (`+0.128 µs` for both EMA + CSLS), `0/6` register spills on `sm_89`.
+- **v2.4.0 production hardening:** Closes both Astra `#381` Audit #2 and `#387` Audit #1 production-landing notes: (1) CSLS `hub_bias` restricted strictly to `FOVEA_KV_LM_TOPIC` in both GPU scan kernels and CPU scan, plus automatic clearing on slot creation/kind transitions; (2) fail-closed `cb_eval` validation (`0x0F` bitmask) with per-chunk `compass_rc` and `compass_seen` checks; (3) post-launch `stream_dirty` tracking before post-launch CUDA status checks.
+
+### Stage-2 Live GPU Verification Slot (`PENDING`)
+
+- Stage 1 runs `100%` CPU-only (`CUDA_VISIBLE_DEVICES=""`, `open_nvidia_fds=0`) with compile-only `nvcc -arch=sm_89 -Xptxas=-v` verification (`0` spills, `0` RPATH).
+- **Stage-2 TODO (RTX 4050 idle):** live `fovea_kv_compass_eval_device_ptr` parity vs CPU host path (`96×1,024`), unwaited 2-stream EMA+CSLS stress test, `fovea_kv_attach_compass` with `enable_taps=false` confirming `FLASH_ATTN_EXT > 0`, `SOFT_MAX == 0`, and `0.0` logit parity, plus end-to-end throughput check.
+
 ## Flash Attention in v2.3.2
 
 The four GGUFs below each ran on a Ryzen 7 8845HS CPU and a 6 GiB RTX 4050 Laptop GPU with stock llama.cpp. AUTO completed the indicated number of `GGML_OP_FLASH_ATTN_EXT` nodes during one appended probe token. The CUDA run checked that every fused result resided on the GPU. With taps enabled, the executed graph instead had zero fused attention nodes and the same number of softmax nodes. The probe used an extra token after the parity measurements because observing an intermediate can change backend fusion.

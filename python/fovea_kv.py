@@ -19,7 +19,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-__version__ = "2.3.2"
+__version__ = "2.4.0"
 FOVEA_KV_ABI_VERSION = 1
 FOVEA_KV_MAX_BOKEH_DELTA = 2048
 FOVEA_KV_SHA256_HEX_LEN = 65
@@ -241,6 +241,80 @@ class _CGenResult(ctypes.Structure):
     ]
 
 
+class ClockMode(IntEnum):
+    NATIVE = 0
+    CLAMPED = 1
+    EARLY_LAND = 2
+
+
+class _CClockPolicy(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_int),
+        ("total_loops", ctypes.c_uint32),
+        ("cond_k", ctypes.c_uint32),
+        ("land_at_loop", ctypes.c_uint32),
+    ]
+
+
+class _CLoopGaze(ctypes.Structure):
+    _fields_ = [
+        ("loop_idx", ctypes.c_int32),
+        ("band1_mass", ctypes.c_float),
+        ("delta_3_1_lag2", ctypes.c_float),
+        ("delta_3_2", ctypes.c_float),
+        ("p1_top_prob", ctypes.c_float),
+        ("valid", ctypes.c_uint32),
+    ]
+
+
+FOVEA_KV_PACK_ID_MAX = 128
+
+
+class _CPackCal(ctypes.Structure):
+    _fields_ = [
+        ("pack_id", ctypes.c_char * FOVEA_KV_PACK_ID_MAX),
+        ("model_sha256", ctypes.c_char * FOVEA_KV_SHA256_HEX_LEN),
+        ("tau_gaze", ctypes.c_double),
+        ("tau_delta_3_2", ctypes.c_double),
+        ("tau_wpk_mounted", ctypes.c_double),
+        ("tau_void", ctypes.c_double),
+        ("ema_alpha", ctypes.c_double),
+        ("hub_lambda", ctypes.c_double),
+    ]
+
+
+class CompassHit(ctypes.Structure):
+    _fields_ = [
+        ("seq", ctypes.c_uint64),
+        ("top_ids", ctypes.c_uint32 * 8),
+        ("top_scores", ctypes.c_float * 8),
+        ("top_kinds", ctypes.c_uint8 * 8),
+        ("action_id", ctypes.c_uint32),
+        ("action_score", ctypes.c_float),
+        ("mounted_id", ctypes.c_uint32),
+        ("mounted_score", ctypes.c_float),
+        ("topic_id", ctypes.c_uint32),
+        ("topic_score", ctypes.c_float),
+        ("topic_second_score", ctypes.c_float),
+        ("n_active", ctypes.c_uint32),
+        ("status", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+FOVEA_KV_COMPASS_ABI_VERSION = 0x00020400
+FOVEA_KV_COMPASS_INVALID_ID = 0xFFFFFFFF
+FOVEA_KV_LM_EMPTY = 0
+FOVEA_KV_LM_ACTION = 1
+FOVEA_KV_LM_MOUNTED = 2
+FOVEA_KV_LM_TOPIC = 3
+FOVEA_KV_LM_DISTRACTOR = 4
+FOVEA_KV_COMPASS_ASYNC_NONBLOCKING = 0
+FOVEA_KV_COMPASS_SYNC_IMMEDIATE = 1
+FOVEA_KV_COMPASS_POOL_LAST_ROW = 0
+FOVEA_KV_COMPASS_POOL_MEAN_ALL = 1
+
+
 class BackendV1(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_size_t), ("abi_version", ctypes.c_uint32),
@@ -263,6 +337,8 @@ class BackendV1(ctypes.Structure):
         ("wsig", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t)),
         ("save_ckvp", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)),
         ("load_ckvp", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_CPageMeta))),
+        ("set_clock_policy", ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(_CClockPolicy))),
+        ("read_loop_gaze", ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(_CLoopGaze))),
     ]
 
 
@@ -276,6 +352,8 @@ FOVEA_KV_CAP_EARLY_ABORT = 1 << 5
 FOVEA_KV_CAP_ELASTIC_LOOPS = 1 << 6
 FOVEA_KV_CAP_RECURRENT_ISOLATED = 1 << 7
 FOVEA_KV_CAP_CKVP_WARM = 1 << 8
+FOVEA_KV_CAP_CLAMPED_CLOCK = 1 << 9
+FOVEA_KV_CAP_EARLY_LANDING = 1 << 10
 
 
 def _bind_lib(lib_path: Path) -> ctypes.CDLL:
@@ -429,6 +507,57 @@ def _bind_lib(lib_path: Path) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.fovea_kv_get_logits.restype = ctypes.c_int
+    lib.fovea_kv_set_clock_policy.argtypes = [handle, ctypes.POINTER(_CClockPolicy)]
+    lib.fovea_kv_set_clock_policy.restype = ctypes.c_int
+    lib.fovea_kv_read_loop_gaze.argtypes = [handle, ctypes.c_int32, ctypes.POINTER(_CLoopGaze)]
+    lib.fovea_kv_read_loop_gaze.restype = ctypes.c_int
+    lib.fovea_kv_load_pack_cal_toml.argtypes = [ctypes.c_char_p, ctypes.POINTER(_CPackCal)]
+    lib.fovea_kv_load_pack_cal_toml.restype = ctypes.c_int
+    lib.fovea_kv_save_pack_cal_toml.argtypes = [ctypes.c_char_p, ctypes.POINTER(_CPackCal)]
+    lib.fovea_kv_save_pack_cal_toml.restype = ctypes.c_int
+    lib.fovea_kv_attach_compass.argtypes = [handle, handle, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    lib.fovea_kv_attach_compass.restype = ctypes.c_int
+    lib.fovea_kv_detach_compass.argtypes = [handle]
+    lib.fovea_kv_detach_compass.restype = ctypes.c_int
+    lib.fovea_kv_last_compass_hit.argtypes = [handle, ctypes.POINTER(CompassHit)]
+    lib.fovea_kv_last_compass_hit.restype = ctypes.c_int
+    lib.fovea_kv_compass_create.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    lib.fovea_kv_compass_create.restype = handle
+    lib.fovea_kv_compass_destroy.argtypes = [handle]
+    lib.fovea_kv_compass_destroy.restype = None
+    lib.fovea_kv_compass_load_wpk_f16.argtypes = [handle, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_float)]
+    lib.fovea_kv_compass_load_wpk_f16.restype = ctypes.c_int32
+    lib.fovea_kv_compass_upload_landmarks_f16.argtypes = [
+        handle, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.fovea_kv_compass_upload_landmarks_f16.restype = ctypes.c_int32
+    lib.fovea_kv_compass_update_slot_f16.argtypes = [
+        handle, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint8, ctypes.POINTER(ctypes.c_uint16),
+    ]
+    lib.fovea_kv_compass_update_slot_f16.restype = ctypes.c_int32
+    lib.fovea_kv_compass_set_ema.argtypes = [handle, ctypes.c_float]
+    lib.fovea_kv_compass_set_ema.restype = ctypes.c_int32
+    lib.fovea_kv_compass_reset_ema.argtypes = [handle, ctypes.c_void_p]
+    lib.fovea_kv_compass_reset_ema.restype = ctypes.c_int32
+    lib.fovea_kv_compass_upload_hub_bias_f32.argtypes = [
+        handle, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_float,
+    ]
+    lib.fovea_kv_compass_upload_hub_bias_f32.restype = ctypes.c_int32
+    lib.fovea_kv_compass_set_hub_lambda.argtypes = [handle, ctypes.c_float]
+    lib.fovea_kv_compass_set_hub_lambda.restype = ctypes.c_int32
+    lib.fovea_kv_compass_eval_host.argtypes = [
+        handle, ctypes.POINTER(ctypes.c_float), ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(CompassHit),
+    ]
+    lib.fovea_kv_compass_eval_host.restype = ctypes.c_int32
+    lib.fovea_kv_compass_copy_last_z_f32.argtypes = [handle, ctypes.POINTER(ctypes.c_float)]
+    lib.fovea_kv_compass_copy_last_z_f32.restype = ctypes.c_int32
+    lib.fovea_kv_compass_abi_version.argtypes = []
+    lib.fovea_kv_compass_abi_version.restype = ctypes.c_uint32
+    lib.fovea_kv_compass_cuda_compiled.argtypes = []
+    lib.fovea_kv_compass_cuda_compiled.restype = ctypes.c_int32
+    lib.fovea_kv_compass_last_error.argtypes = []
+    lib.fovea_kv_compass_last_error.restype = ctypes.c_char_p
     return lib
 
 
@@ -459,6 +588,170 @@ class Calibration:
     gaze_layer: int
     wsig_layer: int
     bokeh_delta: int
+
+
+@dataclass(frozen=True)
+class PackCalibration:
+    pack_id: str
+    model_sha256: str
+    tau_gaze: float
+    tau_delta_3_2: float
+    tau_wpk_mounted: float
+    tau_void: float
+    ema_alpha: float
+    hub_lambda: float
+
+
+def load_pack_cal_toml(path: str | Path, *, lib_path: str | Path = DEFAULT_LIB_PATH) -> PackCalibration:
+    lib = _bind_lib(Path(lib_path))
+    raw = _CPackCal()
+    st = lib.fovea_kv_load_pack_cal_toml(_cstr_bytes(path, "path"), ctypes.byref(raw))
+    if st != FoveaKVStatus.OK:
+        raise FoveaKVError(st, "Cannot load pack calibration TOML")
+    return PackCalibration(
+        pack_id=raw.pack_id.decode("utf-8"),
+        model_sha256=raw.model_sha256.decode("ascii"),
+        tau_gaze=float(raw.tau_gaze),
+        tau_delta_3_2=float(raw.tau_delta_3_2),
+        tau_wpk_mounted=float(raw.tau_wpk_mounted),
+        tau_void=float(raw.tau_void),
+        ema_alpha=float(raw.ema_alpha),
+        hub_lambda=float(raw.hub_lambda),
+    )
+
+
+def save_pack_cal_toml(
+    path: str | Path, cal: PackCalibration, *, lib_path: str | Path = DEFAULT_LIB_PATH
+) -> None:
+    lib = _bind_lib(Path(lib_path))
+    pid_b = _cstr_bytes(cal.pack_id, "pack_id")
+    sha_b = _cstr_bytes(cal.model_sha256, "model_sha256")
+    if len(pid_b) >= FOVEA_KV_PACK_ID_MAX or len(sha_b) >= FOVEA_KV_SHA256_HEX_LEN:
+        raise ValueError("pack_id or model_sha256 exceeds fixed buffer")
+    raw = _CPackCal()
+    raw.pack_id = pid_b
+    raw.model_sha256 = sha_b
+    raw.tau_gaze = float(cal.tau_gaze)
+    raw.tau_delta_3_2 = float(cal.tau_delta_3_2)
+    raw.tau_wpk_mounted = float(cal.tau_wpk_mounted)
+    raw.tau_void = float(cal.tau_void)
+    raw.ema_alpha = float(cal.ema_alpha)
+    raw.hub_lambda = float(cal.hub_lambda)
+    st = lib.fovea_kv_save_pack_cal_toml(_cstr_bytes(path, "path"), ctypes.byref(raw))
+    if st != FoveaKVStatus.OK:
+        raise FoveaKVError(st, "Cannot save pack calibration TOML")
+
+
+class FoveaCompass:
+    """In-process ctypes wrapper for the v2.4.0 Fovea W_PK Compass."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        proj_dim: int,
+        max_landmarks: int,
+        top_k: int = 8,
+        *,
+        lib_path: str | Path = DEFAULT_LIB_PATH,
+    ) -> None:
+        self._lib = _bind_lib(Path(lib_path))
+        self.hidden_dim = int(hidden_dim)
+        self.proj_dim = int(proj_dim)
+        self.max_landmarks = int(max_landmarks)
+        ptr = self._lib.fovea_kv_compass_create(
+            self.hidden_dim, self.proj_dim, self.max_landmarks, int(top_k)
+        )
+        if not ptr:
+            msg = self._lib.fovea_kv_compass_last_error()
+            raise FoveaKVError(-1, msg.decode("utf-8", errors="replace") if msg else "compass create failed")
+        self._h = ctypes.c_void_p(ptr)
+
+    def _check(self, rc: int) -> None:
+        if rc != 0:
+            msg = self._lib.fovea_kv_compass_last_error()
+            raise FoveaKVError(rc, msg.decode("utf-8", errors="replace") if msg else "compass error")
+
+    def __enter__(self) -> "FoveaCompass":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if getattr(self, "_h", None) and self._h.value:
+            self._lib.fovea_kv_compass_destroy(self._h)
+            self._h = ctypes.c_void_p(0)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def abi_version(self) -> int:
+        return int(self._lib.fovea_kv_compass_abi_version())
+
+    def cuda_compiled(self) -> bool:
+        return bool(self._lib.fovea_kv_compass_cuda_compiled())
+
+    def load_wpk_f16(self, wpk_f16: Sequence[int], bias_f32: Optional[Sequence[float]] = None) -> None:
+        if len(wpk_f16) != self.proj_dim * self.hidden_dim:
+            raise ValueError("wpk_f16 length mismatch")
+        w_arr = (ctypes.c_uint16 * len(wpk_f16))(*wpk_f16)
+        if bias_f32 is not None:
+            if len(bias_f32) != self.proj_dim:
+                raise ValueError("bias_f32 length mismatch")
+            b_arr = (ctypes.c_float * len(bias_f32))(*bias_f32)
+            b_ptr = ctypes.cast(b_arr, ctypes.POINTER(ctypes.c_float))
+        else:
+            b_ptr = ctypes.POINTER(ctypes.c_float)()
+        self._check(self._lib.fovea_kv_compass_load_wpk_f16(self._h, w_arr, b_ptr))
+
+    def upload_landmarks_f16(
+        self, l_unit_f16: Sequence[int], ids: Sequence[int], kinds: Sequence[int]
+    ) -> None:
+        n = len(ids)
+        if n > self.max_landmarks or len(kinds) != n or len(l_unit_f16) != n * self.proj_dim:
+            raise ValueError("landmark upload length mismatch")
+        l_arr = (ctypes.c_uint16 * len(l_unit_f16))(*l_unit_f16) if n else None
+        i_arr = (ctypes.c_uint32 * n)(*ids) if n else None
+        k_arr = (ctypes.c_uint8 * n)(*kinds) if n else None
+        self._check(self._lib.fovea_kv_compass_upload_landmarks_f16(self._h, n, l_arr, i_arr, k_arr))
+
+    def update_slot_f16(self, slot: int, lm_id: int, kind: int, vec_unit_f16: Sequence[int]) -> None:
+        if len(vec_unit_f16) != self.proj_dim:
+            raise ValueError("vec_unit_f16 length mismatch")
+        v_arr = (ctypes.c_uint16 * self.proj_dim)(*vec_unit_f16)
+        self._check(self._lib.fovea_kv_compass_update_slot_f16(self._h, int(slot), int(lm_id), int(kind), v_arr))
+
+    def set_ema(self, alpha: float) -> None:
+        self._check(self._lib.fovea_kv_compass_set_ema(self._h, float(alpha)))
+
+    def reset_ema(self) -> None:
+        self._check(self._lib.fovea_kv_compass_reset_ema(self._h, None))
+
+    def upload_hub_bias_f32(self, hub_bias: Sequence[float], lambda_hub: float) -> None:
+        n = len(hub_bias)
+        arr = (ctypes.c_float * n)(*hub_bias) if n else None
+        self._check(self._lib.fovea_kv_compass_upload_hub_bias_f32(self._h, n, arr, float(lambda_hub)))
+
+    def set_hub_lambda(self, lambda_hub: float) -> None:
+        self._check(self._lib.fovea_kv_compass_set_hub_lambda(self._h, float(lambda_hub)))
+
+    def eval_host(
+        self, hidden_f32: Sequence[float], n_rows: int = 1, pool_mode: int = FOVEA_KV_COMPASS_POOL_LAST_ROW
+    ) -> CompassHit:
+        if n_rows <= 0 or len(hidden_f32) < n_rows * self.hidden_dim:
+            raise ValueError("hidden_f32 shorter than n_rows * hidden_dim")
+        arr = (ctypes.c_float * len(hidden_f32))(*hidden_f32)
+        hit = CompassHit()
+        self._check(self._lib.fovea_kv_compass_eval_host(self._h, arr, int(n_rows), int(pool_mode), ctypes.byref(hit)))
+        return hit
+
+    def copy_last_z(self) -> List[float]:
+        arr = (ctypes.c_float * self.proj_dim)()
+        self._check(self._lib.fovea_kv_compass_copy_last_z_f32(self._h, arr))
+        return [float(arr[i]) for i in range(self.proj_dim)]
 
 
 def load_profile(
@@ -586,6 +879,45 @@ class FoveaKVDirect:
         out = (ctypes.c_float * self.model_info()["n_embd"])()
         self._check(self._lib.fovea_kv_read_wsig(self._h, buf, len(ids), layer, early_abort, k, out, len(out)))
         return list(out)
+
+    def set_clock_policy(
+        self, mode: ClockMode | int, total_loops: int, cond_k: int, land_at_loop: int = 0
+    ) -> None:
+        pol = _CClockPolicy(int(mode), int(total_loops), int(cond_k), int(land_at_loop))
+        self._check(self._lib.fovea_kv_set_clock_policy(self._h, ctypes.byref(pol)))
+
+    def read_loop_gaze(self, loop_idx: int) -> Dict[str, Any]:
+        out = _CLoopGaze()
+        self._check(self._lib.fovea_kv_read_loop_gaze(self._h, int(loop_idx), ctypes.byref(out)))
+        return {
+            "loop_idx": int(out.loop_idx),
+            "band1_mass": float(out.band1_mass),
+            "delta_3_1_lag2": float(out.delta_3_1_lag2),
+            "delta_3_2": float(out.delta_3_2),
+            "p1_top_prob": float(out.p1_top_prob),
+            "valid": bool(out.valid),
+        }
+
+    def attach_compass(
+        self,
+        compass: FoveaCompass,
+        tap_layer: int,
+        pool_mode: int = FOVEA_KV_COMPASS_POOL_LAST_ROW,
+        sync_mode: int = FOVEA_KV_COMPASS_SYNC_IMMEDIATE,
+    ) -> None:
+        self._compass = compass
+        self._check(
+            self._lib.fovea_kv_attach_compass(self._h, compass._h, int(tap_layer), int(pool_mode), int(sync_mode))
+        )
+
+    def detach_compass(self) -> None:
+        self._check(self._lib.fovea_kv_detach_compass(self._h))
+        self._compass = None
+
+    def last_compass_hit(self) -> CompassHit:
+        hit = CompassHit()
+        self._check(self._lib.fovea_kv_last_compass_hit(self._h, ctypes.byref(hit)))
+        return hit
 
     def _check(self, st: int) -> None:
         if st != FoveaKVStatus.OK:

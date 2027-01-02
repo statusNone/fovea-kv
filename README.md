@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.3.2-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.3.2"></a>
+  <a href="https://github.com/statusNone/fovea-kv/blob/main/CMakeLists.txt"><img src="https://img.shields.io/badge/release-v2.4.0-38BDF8?style=flat-square&labelColor=0F172A" alt="Release v2.4.0"></a>
   <img src="https://img.shields.io/badge/ABI-C%2B%2B20%20%2F%20C11%20v1-818CF8?style=flat-square&labelColor=0F172A" alt="C++20 / C11 ABI v1">
   <img src="https://img.shields.io/badge/bindings-C11%20%C2%B7%20Rust%20%C2%B7%20Python-A78BFA?style=flat-square&labelColor=0F172A" alt="C11, Rust, Python Bindings">
   <img src="https://img.shields.io/badge/backend-stock%20llama.cpp-34D399?style=flat-square&labelColor=0F172A" alt="Stock llama.cpp">
@@ -11,11 +11,11 @@
   <a href="https://github.com/statusNone/anamnesis"><img src="https://img.shields.io/badge/companion-anamnesis-F59E0B?style=flat-square&labelColor=0F172A" alt="Companion: anamnesis"></a>
 </p>
 
-# fovea-kv v2.3.2
+# fovea-kv v2.4.0
 
 [Run the two-minute CPU demo with Anamnesis v2](https://github.com/statusNone/anamnesis#two-minute-cpu-demo) to see a model recall a deployment code from a mounted page.
 
-Mount text pages in a running model without putting page text in the query. Stock llama.cpp remains the default. Version 2.3 adds the C11 `fovea_kv_backend_v1_t` callback table for external engines, including NoPE page dimming, layer readouts and adjustable loop depth. [Backend ABI and Dory CPU example](docs/backends.md)
+Mount text pages in a running model without putting page text in the query. Stock llama.cpp remains the default. Version 2.3 adds the C11 `fovea_kv_backend_v1_t` callback table for external engines, including NoPE page dimming, layer readouts and adjustable loop depth. Version 2.4 adds **Fovea Compass** (`include/fovea_kv_compass.h` with CPU reference and optional `sm_89` CUDA kernels), additive **looped-model clock control & loop-gaze telemetry** (`include/fovea_kv_backend.h`), and zero-dependency **`<pack>.cal.toml` per-pack calibration** (`[pack_calibration]`). All additions preserve ABI v1 and v2.3.x `fovea_kv_backend_v1_t` binary compatibility. [Backend ABI and Dory CPU example](docs/backends.md)
 
 **SHARP** places pages next to the query. **BOKEH** opens a gap in rotary positions without adding filler tokens. On NoPE models use SHARP and paginate by changing which pages are mounted. The driver rejects nonzero deltas and BOKEH on NoPE.
 
@@ -101,6 +101,15 @@ Call `fovea_kv_swa_info(h, &window)` in C or `swa_info()` in Python and Rust to 
 SWA handles default to SHARP pagination. Loading an SWA profile checks its full GGUF digest and records the calibrated gap in the process, keyed by digest and selected layers. Opening a matching handle snapshots that policy. A positive gap requires exact +16 reference logits on both the first post-gap token and its continuation, conserved attention, and correct greedy conflict recall in both orientations with an improvement over SHARP. Global NoPE and failed optical gates use `nope_paginate`. Each mount checks the requested delta and window again.
 
 The release checks cover Gemma calibration, window overflow, rollback and continuation after cache relocation. [Release verification](docs/verification.md)
+
+## Fovea Compass, Clock Control & Per-Pack Calibration (v2.4.0)
+
+- **Fovea Compass (`include/fovea_kv_compass.h`):** Self-contained C11 API (`sizeof(fovea_kv_compass_hit_t) == 120` B) over a centered `W_PK` concept field (`proj_dim <= 512`, `top_k == 8`) with `1 KiB` FP32 EMA temporal smoothing and `4 KiB` neutral-prose CSLS hubness centering (`-lambda_hub * hub_bias[i]` enforced strictly on `FOVEA_KV_LM_TOPIC` slots and cleared automatically on kind transitions). Provides both a pure-CPU host path (`fovea_kv_compass_eval_host`, always compiled with zero CUDA calls) and optional in-place `sm_89` CUDA kernels (`fovea_kv_compass_eval_device_ptr`, race-free last-retiring-CTA EMA writeback, cross-stream `cudaStreamWaitEvent`, and post-launch `stream_dirty` tracking). Attaching via `fovea_kv_attach_compass` observes only `l_out-<tap_layer>` so stock Flash Attention `AUTO` stays active, and fails closed on wrong hidden width, unsupported dtype, non-dense stride, or unexpected host residency in GPU mode.
+- **Looped-model clock control (`include/fovea_kv_backend.h`):** Additive capability bits `FOVEA_KV_CAP_CLAMPED_CLOCK` (bit 9) and `FOVEA_KV_CAP_EARLY_LANDING` (bit 10) plus trailing `fovea_kv_backend_v1_t` callbacks `set_clock_policy` (`NATIVE`, `CLAMPED` e.g. `clamped_d6`/`clamped_d8`, `EARLY_LAND` e.g. `spoof_r2_c44`) and `read_loop_gaze` (`band1_mass`, `delta_3_1_lag2`, `delta_3_2`, `p1_top_prob`). Legacy v2.3.x vtables continue to open cleanly via `FOVEA_KV_BACKEND_V1_V23_SIZE`.
+- **Per-pack calibration TOML:** Zero-dependency `fovea_kv_load_pack_cal_toml` / `fovea_kv_save_pack_cal_toml` (`[pack_calibration]` with `pack_id`, `model_sha256`, `tau_gaze`, `tau_delta_3_2`, `tau_wpk_mounted`, `tau_void`, `ema_alpha`, `hub_lambda`). Rejects symlinks (`O_NOFOLLOW`), FIFOs, non-finite values, duplicate/unknown/missing keys, and leaves outputs untouched on failure. Reflects `#380`'s finding that `tau_gaze` is per-pack rather than spine-universal.
+- **Rust & Python bindings:** Zero-dep `rust/fovea-kv` (`2.4.0`) exposes `FoveaCompass`, `ClockPolicy`, `LoopGaze`, `PackCalibration`, and `FoveaKv::attach_compass` / `detach_compass` / `last_compass_hit`. `python/fovea_kv.py` (`2.4.0`) exposes matching `ctypes` wrappers.
+
+> Stage 1 verifies CPU-only behavior (`CUDA_VISIBLE_DEVICES=""`) and `nvcc -arch=sm_89` compilation (`0` spills). Live RTX 4050 GPU verification for v2.4.0 is scheduled for Stage 2 before tagging.
 
 ## Build and calibrate
 

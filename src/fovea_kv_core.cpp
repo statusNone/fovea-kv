@@ -13,6 +13,7 @@
 
 #include "fovea_kv.h"
 #include "calibration_internal.h"
+#include "fovea_compass_internal.h"
 
 #include "llama.h"
 #include <memory>
@@ -1076,6 +1077,20 @@ struct TapContext {
     bool capture_kq_mask_l0 = false;
     bool unified_pool_mode = false;
 
+    /* Optional attached Fovea Compass (v2.4.0): observes ONLY l_out-<tap_layer>,
+     * keeping stock Flash Attention AUTO active when enable_taps == false. */
+    fovea_kv_compass_t     *compass = nullptr;
+    fovea_kv_compass_hit_t *compass_pinned_hit = nullptr;
+    fovea_kv_compass_hit_t  last_compass_hit{};
+    bool    compass_enabled = false;
+    bool    compass_expect_device = false;
+    bool    compass_seen = false;
+    int32_t compass_tap_layer = -1;
+    int32_t compass_hidden_dim = 0;
+    int32_t compass_pool_mode = FOVEA_KV_COMPASS_POOL_LAST_ROW;
+    int32_t compass_sync_mode = FOVEA_KV_COMPASS_SYNC_IMMEDIATE;
+    int32_t compass_rc = FOVEA_KV_COMPASS_OK;
+
     /* Exact Hollow-Gap RoPE bridge state:
      * Overrides inp_pos for the single post-gap token so Q/K are rotated to exact start_pos
      * while prefix K stays untouched at its true positions, then cancels the redundant K-shift
@@ -1217,6 +1232,8 @@ struct TapContext {
         last_k_idxs.clear();
         got_kq_mask_l0 = false;
         last_unmasked_cells.clear();
+        compass_seen = false;
+        compass_rc = FOVEA_KV_COMPASS_OK;
         cb_error[0] = '\0';
     }
 };
@@ -1367,6 +1384,23 @@ static bool is_inp_pos_tensor(const char *name) noexcept {
     return p != nullptr && (p[8] == '\0' || p[8] == '#');
 }
 
+static bool match_compass_l_out(const char *name, const char *prefix, uint32_t &out_lid) noexcept {
+    if (!name || !prefix) return false;
+    const char *p = name;
+    const char *h1 = std::strchr(p, '#');
+    char clean[64];
+    if (h1) {
+        p = h1 + 1;
+        const char *h2 = std::strchr(p, '#');
+        const size_t len = h2 ? static_cast<size_t>(h2 - p) : std::strlen(p);
+        if (len >= sizeof(clean)) return false;
+        std::memcpy(clean, p, len);
+        clean[len] = '\0';
+        p = clean;
+    }
+    return parse_layer_suffix(p, prefix, out_lid);
+}
+
 static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noexcept {
     auto *st = static_cast<TapContext *>(user_data);
     if (!st || !t) return false;
@@ -1411,7 +1445,8 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
         }
 
         if (!st->capture_gaze && !st->capture_wsig_last && !st->capture_wsig_mean &&
-            !st->capture_eplh && !st->capture_k_idxs && !st->capture_kq_mask_l0) {
+            !st->capture_eplh && !st->capture_k_idxs && !st->capture_kq_mask_l0 &&
+            !st->compass_enabled) {
             return false;
         }
 
@@ -1565,6 +1600,55 @@ static bool fovea_eval_cb(struct ggml_tensor *t, bool ask, void *user_data) noex
                 if (sweep) st->sweep->gaze[lid] = st->last_gaze;
             }
             return true;
+        }
+
+        if (st->compass_enabled && st->compass != nullptr &&
+            match_compass_l_out(t->name, st->multi_stream ? "l_last-" : "l_out-", lid)) {
+            if (st->physical(lid, true) && lid < st->n_layer &&
+                static_cast<int32_t>(lid) == st->compass_tap_layer) {
+                if (ask) return true;
+                const int32_t dtype_tag = (t->type == GGML_TYPE_F32) ? FOVEA_COMPASS_DTYPE_F32
+                    : (t->type == GGML_TYPE_F16) ? FOVEA_COMPASS_DTYPE_F16 : -1;
+                const bool on_host = (!t->buffer || ggml_backend_buffer_is_host(t->buffer));
+                const int32_t vrc = fovea_compass_validate_tensor_view(
+                    st->compass_hidden_dim, t->ne[0], t->ne[1], dtype_tag,
+                    static_cast<size_t>(t->nb[0]), static_cast<size_t>(t->nb[1]),
+                    on_host ? 1 : 0, st->compass_expect_device ? 1 : 0);
+                if (vrc != FOVEA_KV_COMPASS_OK || !t->data) {
+                    st->compass_rc = (vrc != FOVEA_KV_COMPASS_OK) ? vrc : FOVEA_KV_COMPASS_ERR_ARG;
+                    st->set_cb_error("compass l_out tensor validation failed");
+                    return false;
+                }
+                const int32_t is_f16 = (dtype_tag == FOVEA_COMPASS_DTYPE_F16) ? 1 : 0;
+                int32_t crc = FOVEA_KV_COMPASS_OK;
+                if (on_host) {
+                    crc = fovea_kv_compass_eval_host_strided(
+                        st->compass, t->data, is_f16,
+                        static_cast<int32_t>(t->ne[1]), static_cast<size_t>(t->nb[1]),
+                        st->compass_pool_mode, &st->last_compass_hit);
+                } else {
+                    fovea_kv_compass_hit_t *dst = st->compass_pinned_hit
+                        ? st->compass_pinned_hit : &st->last_compass_hit;
+                    crc = fovea_kv_compass_eval_device_ptr_strided(
+                        st->compass, t->data, is_f16,
+                        static_cast<int32_t>(t->ne[1]), static_cast<size_t>(t->nb[1]),
+                        st->compass_pool_mode, nullptr, st->compass_sync_mode, dst);
+                    if (crc == FOVEA_KV_COMPASS_OK &&
+                        st->compass_sync_mode == FOVEA_KV_COMPASS_SYNC_IMMEDIATE &&
+                        dst != &st->last_compass_hit) {
+                        std::memcpy(&st->last_compass_hit, dst, sizeof(fovea_kv_compass_hit_t));
+                    }
+                }
+                st->compass_rc = crc;
+                if (crc != FOVEA_KV_COMPASS_OK) {
+                    st->set_cb_error(fovea_kv_compass_last_error());
+                    return false;
+                }
+                st->compass_seen = true;
+                if (!(st->capture_wsig_last || st->capture_wsig_mean || st->capture_eplh)) {
+                    return true;
+                }
+            }
         }
 
         if ((st->capture_wsig_last || st->capture_wsig_mean || st->capture_eplh) &&
@@ -2289,6 +2373,15 @@ struct fovea_kv_handle {
     ~fovea_kv_handle() noexcept { cleanup(); }
 
     void cleanup() noexcept {
+        if (tap.compass) {
+            (void)fovea_kv_compass_wait(tap.compass, nullptr);
+            tap.compass = nullptr;
+        }
+        tap.compass_enabled = false;
+        if (tap.compass_pinned_hit) {
+            fovea_kv_compass_free_pinned_hit(tap.compass_pinned_hit);
+            tap.compass_pinned_hit = nullptr;
+        }
         if (ctx) { llama_free(ctx); ctx = nullptr; }
         for (auto &kv : lora_slots) {
             if (kv.second) llama_adapter_lora_free(kv.second);
@@ -2491,8 +2584,16 @@ struct fovea_kv_handle {
                     err = "hollow-gap bridge llama_process failed with rc=" + std::to_string(rc0);
                     return false;
                 }
+                if (tap.compass_rc != FOVEA_KV_COMPASS_OK) {
+                    err = std::string("hollow-gap bridge compass error: ") + tap.cb_error;
+                    return false;
+                }
                 if (tap.has_cb_error()) {
                     err = std::string("hollow-gap bridge cb_eval error: ") + tap.cb_error;
+                    return false;
+                }
+                if (tap.compass_enabled && !tap.compass_seen) {
+                    err = "hollow-gap bridge missing compass tap at l_out-" + std::to_string(tap.compass_tap_layer);
                     return false;
                 }
                 if (!tap.bridge_pos_applied) {
@@ -2612,8 +2713,16 @@ struct fovea_kv_handle {
                 err = "llama_process failed with rc=" + std::to_string(rc);
                 return false;
             }
+            if (tap.compass_rc != FOVEA_KV_COMPASS_OK) {
+                err = std::string("compass cb_eval error: ") + tap.cb_error;
+                return false;
+            }
             if (tap.has_cb_error()) {
                 err = std::string("cb_eval error: ") + tap.cb_error;
+                return false;
+            }
+            if (tap.compass_enabled && !tap.compass_seen) {
+                err = "missing compass tap at l_out-" + std::to_string(tap.compass_tap_layer);
                 return false;
             }
             if (do_k_idxs) {
@@ -6114,6 +6223,84 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_get_logits(fovea_kv_t *h,
     }
     return FOVEA_KV_OK;
     FOVEA_C_CATCH_HANDLE(h)
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_attach_compass(fovea_kv_t *h,
+                                                       fovea_kv_compass_t *compass,
+                                                       int32_t tap_layer,
+                                                       int32_t pool_mode,
+                                                       int32_t sync_mode) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!compass) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "compass must be non-null");
+    if (h->backend)
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "compass attachment requires native llama.cpp handle");
+    if (tap_layer < 0 || static_cast<uint32_t>(tap_layer) >= h->n_layer)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "compass tap_layer out of range");
+    if (pool_mode != FOVEA_KV_COMPASS_POOL_LAST_ROW && pool_mode != FOVEA_KV_COMPASS_POOL_MEAN_ALL)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid compass pool_mode");
+    if (sync_mode != FOVEA_KV_COMPASS_ASYNC_NONBLOCKING && sync_mode != FOVEA_KV_COMPASS_SYNC_IMMEDIATE)
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "invalid compass sync_mode");
+    if (fovea_compass_internal_hidden_dim(compass) != static_cast<int32_t>(h->n_embd))
+        return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "compass hidden_dim does not match model n_embd");
+    const bool expect_device = (h->ngl > 0);
+    if (expect_device && !fovea_kv_compass_cuda_compiled())
+        return h->fail_cstr(FOVEA_KV_ERR_UNSUPPORTED, "CUDA compass kernels not compiled for GPU handle");
+    FOVEA_C_TRY
+    if (h->tap.compass) {
+        (void)fovea_kv_compass_wait(h->tap.compass, nullptr);
+    }
+    if (expect_device && !h->tap.compass_pinned_hit) {
+        if (fovea_kv_compass_alloc_pinned_hit(&h->tap.compass_pinned_hit) != FOVEA_KV_COMPASS_OK) {
+            return h->fail_cstr(FOVEA_KV_ERR_OOM, fovea_kv_compass_last_error());
+        }
+    }
+    h->tap.compass               = compass;
+    h->tap.compass_tap_layer     = tap_layer;
+    h->tap.compass_hidden_dim    = static_cast<int32_t>(h->n_embd);
+    h->tap.compass_pool_mode     = pool_mode;
+    h->tap.compass_sync_mode     = sync_mode;
+    h->tap.compass_expect_device = expect_device;
+    h->tap.compass_seen          = false;
+    h->tap.compass_rc            = FOVEA_KV_COMPASS_OK;
+    h->tap.last_compass_hit      = fovea_kv_compass_hit_t{};
+    h->tap.compass_enabled       = true;
+    return FOVEA_KV_OK;
+    FOVEA_C_CATCH_HANDLE(h)
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_detach_compass(fovea_kv_t *h) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (h->tap.compass) {
+        (void)fovea_kv_compass_wait(h->tap.compass, nullptr);
+    }
+    h->tap.compass_enabled       = false;
+    h->tap.compass               = nullptr;
+    h->tap.compass_tap_layer     = -1;
+    h->tap.compass_hidden_dim    = 0;
+    h->tap.compass_expect_device = false;
+    h->tap.compass_seen          = false;
+    h->tap.compass_rc            = FOVEA_KV_COMPASS_OK;
+    if (h->tap.compass_pinned_hit) {
+        fovea_kv_compass_free_pinned_hit(h->tap.compass_pinned_hit);
+        h->tap.compass_pinned_hit = nullptr;
+    }
+    return FOVEA_KV_OK;
+}
+
+FOVEA_KV_API fovea_kv_status_t fovea_kv_last_compass_hit(fovea_kv_t *h,
+                                                         fovea_kv_compass_hit_t *out_hit) {
+    if (!h) return FOVEA_KV_ERR_INVALID_ARG;
+    if (!out_hit) return h->fail_cstr(FOVEA_KV_ERR_INVALID_ARG, "out_hit must be non-null");
+    if (!h->tap.compass_enabled || !h->tap.compass)
+        return h->fail_cstr(FOVEA_KV_ERR_NOT_INITIALIZED, "no compass attached");
+    if (h->tap.compass_pinned_hit) {
+        const int32_t wrc = fovea_kv_compass_wait(h->tap.compass, &h->tap.last_compass_hit);
+        if (wrc != FOVEA_KV_COMPASS_OK) {
+            return h->fail_cstr(FOVEA_KV_ERR_INTERNAL, fovea_kv_compass_last_error());
+        }
+    }
+    std::memcpy(out_hit, &h->tap.last_compass_hit, sizeof(fovea_kv_compass_hit_t));
+    return FOVEA_KV_OK;
 }
 
 } /* extern "C" */

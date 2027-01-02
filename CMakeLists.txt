@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # fovea-kv — Standalone Model-Agnostic C++20 + C11-ABI KV-Cache Feed Driver
 cmake_minimum_required(VERSION 3.20)
-project(fovea_kv VERSION 2.3.2 LANGUAGES C CXX)
+project(fovea_kv VERSION 2.4.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 set(CMAKE_SKIP_RPATH ON)
@@ -15,6 +15,29 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(FOVEA_LLAMA_DIR "" CACHE PATH "Optional llama.cpp install prefix or build directory")
 option(FOVEA_KV_BUILD_FAULT_TEST "Build optional injected-OOM multi-victim rollback test binary" OFF)
+set(FOVEA_KV_ENABLE_CUDA "AUTO" CACHE STRING "Build optional in-place CUDA Fovea Compass kernels (AUTO, ON, OFF)")
+set_property(CACHE FOVEA_KV_ENABLE_CUDA PROPERTY STRINGS AUTO ON OFF)
+set(FOVEA_KV_CUDA_ARCH "89" CACHE STRING "CUDA SM architecture for optional Fovea Compass kernels")
+
+set(_FOVEA_HAVE_CUDA OFF)
+if(NOT FOVEA_KV_ENABLE_CUDA STREQUAL "OFF")
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        set(_FOVEA_HAVE_CUDA ON)
+        set(CMAKE_CUDA_STANDARD 17)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        message(STATUS "CUDA enabled for Fovea Compass (arch=sm_${FOVEA_KV_CUDA_ARCH}, compiler=${CMAKE_CUDA_COMPILER})")
+    elseif(FOVEA_KV_ENABLE_CUDA STREQUAL "ON")
+        message(FATAL_ERROR "FOVEA_KV_ENABLE_CUDA=ON but no CUDA compiler (nvcc) was found")
+    else()
+        message(STATUS "CUDA compiler not found; building CPU-only Fovea Compass")
+    endif()
+else()
+    message(STATUS "FOVEA_KV_ENABLE_CUDA=OFF; building CPU-only Fovea Compass")
+endif()
 
 set(_FOVEA_LLAMA_ROOT "${FOVEA_LLAMA_DIR}")
 if(NOT _FOVEA_LLAMA_ROOT AND DEFINED ENV{FOVEA_LLAMA_DIR} AND NOT "$ENV{FOVEA_LLAMA_DIR}" STREQUAL "")
@@ -70,18 +93,32 @@ set(FOVEA_LINK_FLAGS
 
 # 1. Shared library exporting strictly the clean extern "C" ABI (include/fovea_kv.h)
 #    No build-tree RPATH embedded in libfovea_kv.so; zero fault-injection code compiled in.
-add_library(fovea_kv SHARED src/fovea_kv_core.cpp src/calibration.cpp)
+set(_FOVEA_KV_SOURCES
+    src/fovea_kv_core.cpp
+    src/calibration.cpp
+    src/fovea_compass_cpu.cpp
+    src/fovea_cal_toml.c
+)
+if(_FOVEA_HAVE_CUDA)
+    list(APPEND _FOVEA_KV_SOURCES src/fovea_compass.cu)
+endif()
+add_library(fovea_kv SHARED ${_FOVEA_KV_SOURCES})
 target_include_directories(fovea_kv
     PUBLIC  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
             $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR}
 )
 target_compile_definitions(fovea_kv PRIVATE FOVEA_KV_BUILD_SHARED)
+if(_FOVEA_HAVE_CUDA)
+    target_compile_definitions(fovea_kv PRIVATE FOVEA_KV_WITH_CUDA=1)
+    set_target_properties(fovea_kv PROPERTIES CUDA_ARCHITECTURES "${FOVEA_KV_CUDA_ARCH}")
+    target_compile_options(fovea_kv PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xptxas=-v;-Xcompiler=-fPIC,-Wall,-Wextra>
+    )
+endif()
 target_compile_options(fovea_kv PRIVATE
-    ${FOVEA_COMMON_FLAGS}
-    -fvisibility=hidden
-    -fvisibility-inlines-hidden
-    -frandom-seed=fovea_kv_core_v1
+    $<$<COMPILE_LANGUAGE:C,CXX>:${FOVEA_COMMON_FLAGS};-fvisibility=hidden;-frandom-seed=fovea_kv_core_v1>
+    $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
 )
 target_link_options(fovea_kv PRIVATE ${FOVEA_LINK_FLAGS})
 if(UNIX AND NOT APPLE)
@@ -97,6 +134,9 @@ target_link_libraries(fovea_kv PRIVATE
     pthread
     m
 )
+if(_FOVEA_HAVE_CUDA)
+    target_link_libraries(fovea_kv PRIVATE CUDA::cudart)
+endif()
 set_target_properties(fovea_kv PROPERTIES
     OUTPUT_NAME "fovea_kv"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -141,7 +181,11 @@ set_target_properties(fovea_kv_selftest PROPERTIES
 
 # 4. Optional isolated fault-injection multi-victim rollback test (OFF by default; never touches libfovea_kv.so!)
 if(FOVEA_KV_BUILD_FAULT_TEST)
-    add_library(fovea_fault_core STATIC src/fovea_kv_core.cpp)
+    set(_FOVEA_FAULT_SOURCES src/fovea_kv_core.cpp src/fovea_compass_cpu.cpp src/fovea_cal_toml.c)
+    if(_FOVEA_HAVE_CUDA)
+        list(APPEND _FOVEA_FAULT_SOURCES src/fovea_compass.cu)
+    endif()
+    add_library(fovea_fault_core STATIC ${_FOVEA_FAULT_SOURCES})
     target_include_directories(fovea_fault_core PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${LLAMA_INCLUDE_DIR}
@@ -150,9 +194,15 @@ if(FOVEA_KV_BUILD_FAULT_TEST)
     target_compile_definitions(fovea_fault_core PRIVATE
         FOVEA_KV_ENABLE_FAULT_INJECTION=1
     )
+    if(_FOVEA_HAVE_CUDA)
+        target_compile_definitions(fovea_fault_core PRIVATE FOVEA_KV_WITH_CUDA=1)
+        set_target_properties(fovea_fault_core PROPERTIES CUDA_ARCHITECTURES "${FOVEA_KV_CUDA_ARCH}")
+        target_compile_options(fovea_fault_core PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xptxas=-v;-Xcompiler=-fPIC,-Wall,-Wextra>
+        )
+    endif()
     target_compile_options(fovea_fault_core PRIVATE
-        ${FOVEA_COMMON_FLAGS}
-        -frandom-seed=fovea_fault_core_v1
+        $<$<COMPILE_LANGUAGE:C,CXX>:${FOVEA_COMMON_FLAGS};-frandom-seed=fovea_fault_core_v1>
     )
     target_link_libraries(fovea_fault_core PRIVATE
         ${LLAMA_LIB}
@@ -162,6 +212,9 @@ if(FOVEA_KV_BUILD_FAULT_TEST)
         pthread
         m
     )
+    if(_FOVEA_HAVE_CUDA)
+        target_link_libraries(fovea_fault_core PRIVATE CUDA::cudart)
+    endif()
     foreach(test IN ITEMS fovea_kv_rollback_test hybrid_test)
         add_executable(${test} tests/${test}.cpp)
         target_include_directories(${test} PRIVATE ${CMAKE_SOURCE_DIR}/include ${LLAMA_INCLUDE_DIR} ${GGML_INCLUDE_DIR})
@@ -187,7 +240,10 @@ install(TARGETS fovea_kv
 install(TARGETS fovea-kv-daemon fovea-calibrate
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
-install(FILES "${CMAKE_SOURCE_DIR}/include/fovea_kv.h"
+install(FILES
+    "${CMAKE_SOURCE_DIR}/include/fovea_kv.h"
+    "${CMAKE_SOURCE_DIR}/include/fovea_kv_compass.h"
+    "${CMAKE_SOURCE_DIR}/include/fovea_kv_backend.h"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
 )
 install(FILES "${CMAKE_BINARY_DIR}/fovea-kv.pc"
@@ -265,5 +321,29 @@ if(BUILD_TESTING)
     target_link_libraries(backend_test PRIVATE fovea_kv)
     add_test(NAME backend COMMAND backend_test)
     set_tests_properties(backend PROPERTIES ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+
+    add_executable(compass_cpu_test tests/compass_cpu_test.cpp)
+    target_include_directories(compass_cpu_test PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_options(compass_cpu_test PRIVATE ${FOVEA_COMMON_FLAGS})
+    target_link_libraries(compass_cpu_test PRIVATE fovea_kv m)
+    add_test(NAME compass_cpu COMMAND compass_cpu_test)
+    set_tests_properties(compass_cpu PROPERTIES ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+
+    add_executable(pack_cal_toml_test tests/pack_cal_toml_test.c)
+    target_include_directories(pack_cal_toml_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_options(pack_cal_toml_test PRIVATE ${FOVEA_COMMON_FLAGS})
+    target_link_libraries(pack_cal_toml_test PRIVATE fovea_kv m)
+    add_test(NAME pack_cal_toml COMMAND pack_cal_toml_test)
+    set_tests_properties(pack_cal_toml PROPERTIES ENVIRONMENT
+        "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
+
+    add_executable(backend_v24_abi_test tests/backend_v24_abi_test.c)
+    target_include_directories(backend_v24_abi_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_options(backend_v24_abi_test PRIVATE ${FOVEA_COMMON_FLAGS})
+    target_link_libraries(backend_v24_abi_test PRIVATE fovea_kv m)
+    add_test(NAME backend_v24_abi COMMAND backend_v24_abi_test)
+    set_tests_properties(backend_v24_abi PROPERTIES ENVIRONMENT
         "CUDA_VISIBLE_DEVICES=;LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fovea_kv>:$ENV{LD_LIBRARY_PATH}")
 endif()

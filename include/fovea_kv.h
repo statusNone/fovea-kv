@@ -30,6 +30,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fovea_kv_backend.h"
+#include "fovea_kv_compass.h"
+
 #if defined(_WIN32) || defined(__CYGWIN__)
 #  ifdef FOVEA_KV_BUILD_SHARED
 #    define FOVEA_KV_API __declspec(dllexport)
@@ -48,7 +51,7 @@
 extern "C" {
 #endif
 
-#define FOVEA_KV_VERSION_STRING   "2.3.2"
+#define FOVEA_KV_VERSION_STRING   "2.4.0"
 #define FOVEA_KV_ABI_VERSION      1u
 #define FOVEA_KV_MAX_BOKEH_DELTA  2048
 #define FOVEA_KV_SHA256_HEX_LEN   65u
@@ -282,7 +285,14 @@ typedef struct fovea_kv_backend_v1 {
     /* Serialize the supplied immutable page without changing mounts, logits or stream state. */
     fovea_kv_status_t (*save_ckvp)(void *ctx, const void *page, const char *path);
     fovea_kv_status_t (*load_ckvp)(void *ctx, const char *path, void **page, fovea_kv_page_meta_t *meta);
+    /* Additive v2.4.0 tail callbacks (guarded by struct_size so v2.3.x tables stay valid). */
+    int32_t (*set_clock_policy)(void *ctx, const fovea_kv_clock_policy_t *policy);
+    int32_t (*read_loop_gaze)(void *ctx, int32_t loop_idx, fovea_kv_loop_gaze_t *out);
 } fovea_kv_backend_v1_t;
+
+#define FOVEA_KV_BACKEND_V1_V23_SIZE offsetof(fovea_kv_backend_v1_t, set_clock_policy)
+#define FOVEA_KV_BACKEND_V1_HAS_FIELD(v, field) \
+    ((v)->struct_size >= offsetof(fovea_kv_backend_v1_t, field) + sizeof((v)->field))
 
 FOVEA_KV_API fovea_kv_status_t fovea_kv_create_with_backend(const fovea_kv_backend_v1_t *vtable,
     void *ctx, const fovea_kv_config_t *cfg, fovea_kv_t **out);
@@ -303,6 +313,26 @@ FOVEA_KV_API fovea_kv_status_t fovea_kv_query_wsig(fovea_kv_t *h, const int32_t 
                                                     size_t n, float *out, size_t width);
 FOVEA_KV_API fovea_kv_status_t fovea_kv_read_wsig(fovea_kv_t *h, const int32_t *ids, size_t n,
     uint32_t layer, bool early_abort, uint32_t k, float *out, size_t width);
+
+/* Additive v2.4.0: looped-model clock control, loop-gaze wave telemetry,
+ * per-pack TOML calibration, and optional Fovea Compass attachment. */
+FOVEA_KV_API fovea_kv_status_t fovea_kv_set_clock_policy(fovea_kv_t *h,
+                                                         const fovea_kv_clock_policy_t *policy);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_read_loop_gaze(fovea_kv_t *h,
+                                                       int32_t loop_idx,
+                                                       fovea_kv_loop_gaze_t *out);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_load_pack_cal_toml(const char *path,
+                                                           fovea_kv_pack_cal_t *out);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_save_pack_cal_toml(const char *path,
+                                                           const fovea_kv_pack_cal_t *cal);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_attach_compass(fovea_kv_t *h,
+                                                       fovea_kv_compass_t *compass,
+                                                       int32_t tap_layer,
+                                                       int32_t pool_mode,
+                                                       int32_t sync_mode);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_detach_compass(fovea_kv_t *h);
+FOVEA_KV_API fovea_kv_status_t fovea_kv_last_compass_hit(fovea_kv_t *h,
+                                                         fovea_kv_compass_hit_t *out_hit);
 
 /* 1. Lifecycle & Metadata */
 FOVEA_KV_API uint32_t          fovea_kv_abi_version(void);

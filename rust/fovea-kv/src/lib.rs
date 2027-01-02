@@ -21,6 +21,26 @@ pub const FOVEA_KV_CAP_EARLY_ABORT: u64 = 1 << 5;
 pub const FOVEA_KV_CAP_ELASTIC_LOOPS: u64 = 1 << 6;
 pub const FOVEA_KV_CAP_RECURRENT_ISOLATED: u64 = 1 << 7;
 pub const FOVEA_KV_CAP_CKVP_WARM: u64 = 1 << 8;
+pub const FOVEA_KV_CAP_CLAMPED_CLOCK: u64 = 1 << 9;
+pub const FOVEA_KV_CAP_EARLY_LANDING: u64 = 1 << 10;
+
+pub const FOVEA_KV_COMPASS_ABI_VERSION: u32 = 0x0002_0400;
+pub const FOVEA_KV_COMPASS_TOP_K: usize = 8;
+pub const FOVEA_KV_COMPASS_INVALID_ID: u32 = 0xFFFF_FFFF;
+
+pub const FOVEA_KV_LM_EMPTY: u8 = 0;
+pub const FOVEA_KV_LM_ACTION: u8 = 1;
+pub const FOVEA_KV_LM_MOUNTED: u8 = 2;
+pub const FOVEA_KV_LM_TOPIC: u8 = 3;
+pub const FOVEA_KV_LM_DISTRACTOR: u8 = 4;
+
+pub const FOVEA_KV_COMPASS_ASYNC_NONBLOCKING: i32 = 0;
+pub const FOVEA_KV_COMPASS_SYNC_IMMEDIATE: i32 = 1;
+
+pub const FOVEA_KV_COMPASS_POOL_LAST_ROW: i32 = 0;
+pub const FOVEA_KV_COMPASS_POOL_MEAN_ALL: i32 = 1;
+
+pub const FOVEA_KV_PACK_ID_MAX: usize = 128;
 
 pub mod sys {
     use std::os::raw::{c_char, c_double, c_float, c_int};
@@ -173,6 +193,63 @@ pub mod sys {
     }
 
     #[repr(C)]
+    pub struct fovea_kv_compass_handle {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct fovea_kv_compass_hit_t {
+        pub seq: u64,
+        pub top_ids: [u32; 8],
+        pub top_scores: [f32; 8],
+        pub top_kinds: [u8; 8],
+        pub action_id: u32,
+        pub action_score: f32,
+        pub mounted_id: u32,
+        pub mounted_score: f32,
+        pub topic_id: u32,
+        pub topic_score: f32,
+        pub topic_second_score: f32,
+        pub n_active: u32,
+        pub status: u32,
+        pub reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct fovea_kv_clock_policy_t {
+        pub mode: c_int,
+        pub total_loops: u32,
+        pub cond_k: u32,
+        pub land_at_loop: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Debug, Clone, Copy, PartialEq)]
+    pub struct fovea_kv_loop_gaze_t {
+        pub loop_idx: i32,
+        pub band1_mass: f32,
+        pub delta_3_1_lag2: f32,
+        pub delta_3_2: f32,
+        pub p1_top_prob: f32,
+        pub valid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct fovea_kv_pack_cal_t {
+        pub pack_id: [c_char; super::FOVEA_KV_PACK_ID_MAX],
+        pub model_sha256: [c_char; super::FOVEA_KV_SHA256_HEX_LEN],
+        pub tau_gaze: c_double,
+        pub tau_delta_3_2: c_double,
+        pub tau_wpk_mounted: c_double,
+        pub tau_void: c_double,
+        pub ema_alpha: c_double,
+        pub hub_lambda: c_double,
+    }
+
+    #[repr(C)]
     pub struct fovea_kv_backend_v1_t {
         pub struct_size: usize,
         pub abi_version: u32,
@@ -277,6 +354,12 @@ pub mod sys {
                 *mut *mut std::ffi::c_void,
                 *mut fovea_kv_page_meta_t,
             ) -> c_int,
+        >,
+        pub set_clock_policy: Option<
+            unsafe extern "C" fn(*mut std::ffi::c_void, *const fovea_kv_clock_policy_t) -> i32,
+        >,
+        pub read_loop_gaze: Option<
+            unsafe extern "C" fn(*mut std::ffi::c_void, i32, *mut fovea_kv_loop_gaze_t) -> i32,
         >,
     }
 
@@ -453,6 +536,90 @@ pub mod sys {
             cap: usize,
             out_n: *mut usize,
         ) -> c_int;
+        pub fn fovea_kv_set_clock_policy(
+            h: *mut fovea_kv_handle,
+            policy: *const fovea_kv_clock_policy_t,
+        ) -> c_int;
+        pub fn fovea_kv_read_loop_gaze(
+            h: *mut fovea_kv_handle,
+            loop_idx: i32,
+            out: *mut fovea_kv_loop_gaze_t,
+        ) -> c_int;
+        pub fn fovea_kv_load_pack_cal_toml(
+            path: *const c_char,
+            out: *mut fovea_kv_pack_cal_t,
+        ) -> c_int;
+        pub fn fovea_kv_save_pack_cal_toml(
+            path: *const c_char,
+            cal: *const fovea_kv_pack_cal_t,
+        ) -> c_int;
+        pub fn fovea_kv_attach_compass(
+            h: *mut fovea_kv_handle,
+            compass: *mut fovea_kv_compass_handle,
+            tap_layer: i32,
+            pool_mode: i32,
+            sync_mode: i32,
+        ) -> c_int;
+        pub fn fovea_kv_detach_compass(h: *mut fovea_kv_handle) -> c_int;
+        pub fn fovea_kv_last_compass_hit(
+            h: *mut fovea_kv_handle,
+            out_hit: *mut fovea_kv_compass_hit_t,
+        ) -> c_int;
+        pub fn fovea_kv_compass_create(
+            hidden_dim: i32,
+            proj_dim: i32,
+            max_landmarks: i32,
+            top_k: i32,
+        ) -> *mut fovea_kv_compass_handle;
+        pub fn fovea_kv_compass_destroy(ctx: *mut fovea_kv_compass_handle);
+        pub fn fovea_kv_compass_load_wpk_f16(
+            ctx: *mut fovea_kv_compass_handle,
+            wpk_f16: *const u16,
+            bias_f32_opt: *const f32,
+        ) -> i32;
+        pub fn fovea_kv_compass_upload_landmarks_f16(
+            ctx: *mut fovea_kv_compass_handle,
+            count: i32,
+            l_unit_f16: *const u16,
+            ids: *const u32,
+            kinds: *const u8,
+        ) -> i32;
+        pub fn fovea_kv_compass_update_slot_f16(
+            ctx: *mut fovea_kv_compass_handle,
+            slot: i32,
+            id: u32,
+            kind: u8,
+            vec_unit_f16: *const u16,
+        ) -> i32;
+        pub fn fovea_kv_compass_set_ema(ctx: *mut fovea_kv_compass_handle, alpha: f32) -> i32;
+        pub fn fovea_kv_compass_reset_ema(
+            ctx: *mut fovea_kv_compass_handle,
+            cuda_stream_opt: *mut std::ffi::c_void,
+        ) -> i32;
+        pub fn fovea_kv_compass_upload_hub_bias_f32(
+            ctx: *mut fovea_kv_compass_handle,
+            count: i32,
+            hub_bias: *const f32,
+            lambda_hub: f32,
+        ) -> i32;
+        pub fn fovea_kv_compass_set_hub_lambda(
+            ctx: *mut fovea_kv_compass_handle,
+            lambda_hub: f32,
+        ) -> i32;
+        pub fn fovea_kv_compass_eval_host(
+            ctx: *mut fovea_kv_compass_handle,
+            h_hidden_f32: *const f32,
+            n_rows: i32,
+            pool_mode: i32,
+            out_hit: *mut fovea_kv_compass_hit_t,
+        ) -> i32;
+        pub fn fovea_kv_compass_copy_last_z_f32(
+            ctx: *mut fovea_kv_compass_handle,
+            h_z_out: *mut f32,
+        ) -> i32;
+        pub fn fovea_kv_compass_abi_version() -> u32;
+        pub fn fovea_kv_compass_cuda_compiled() -> i32;
+        pub fn fovea_kv_compass_last_error() -> *const c_char;
     }
 }
 
@@ -1241,5 +1408,366 @@ impl Drop for FoveaKv {
             unsafe { sys::fovea_kv_close(self.handle) };
             self.handle = ptr::null_mut();
         }
+    }
+}
+
+pub type CompassHit = sys::fovea_kv_compass_hit_t;
+pub type LoopGaze = sys::fovea_kv_loop_gaze_t;
+
+const _: () = assert!(std::mem::size_of::<CompassHit>() == 120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ClockMode {
+    Native = 0,
+    Clamped = 1,
+    EarlyLand = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockPolicy {
+    pub mode: ClockMode,
+    pub total_loops: u32,
+    pub cond_k: u32,
+    pub land_at_loop: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackCalibration {
+    pub pack_id: String,
+    pub model_sha256: String,
+    pub tau_gaze: f64,
+    pub tau_delta_3_2: f64,
+    pub tau_wpk_mounted: f64,
+    pub tau_void: f64,
+    pub ema_alpha: f64,
+    pub hub_lambda: f64,
+}
+
+impl PackCalibration {
+    pub fn load_toml(path: &str) -> Result<Self, FoveaKvError> {
+        let path_c = to_cstring(path)?;
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_pack_cal_t>() };
+        let rc = unsafe { sys::fovea_kv_load_pack_cal_toml(path_c.as_ptr(), &mut raw) };
+        if rc != 0 {
+            return Err(FoveaKvError {
+                status: Status::from(rc),
+                message: "Cannot load pack calibration TOML".to_owned(),
+            });
+        }
+        let pack_id = unsafe { CStr::from_ptr(raw.pack_id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let model_sha256 = unsafe { CStr::from_ptr(raw.model_sha256.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            pack_id,
+            model_sha256,
+            tau_gaze: raw.tau_gaze,
+            tau_delta_3_2: raw.tau_delta_3_2,
+            tau_wpk_mounted: raw.tau_wpk_mounted,
+            tau_void: raw.tau_void,
+            ema_alpha: raw.ema_alpha,
+            hub_lambda: raw.hub_lambda,
+        })
+    }
+
+    pub fn save_toml(&self, path: &str) -> Result<(), FoveaKvError> {
+        let path_c = to_cstring(path)?;
+        let pid_b = self.pack_id.as_bytes();
+        let sha_b = self.model_sha256.as_bytes();
+        if pid_b.len() >= FOVEA_KV_PACK_ID_MAX || sha_b.len() >= FOVEA_KV_SHA256_HEX_LEN {
+            return Err(FoveaKvError {
+                status: Status::InvalidArg,
+                message: "pack_id or model_sha256 exceeds fixed buffer".to_owned(),
+            });
+        }
+        let mut raw = unsafe { std::mem::zeroed::<sys::fovea_kv_pack_cal_t>() };
+        for (dst, &b) in raw.pack_id.iter_mut().zip(pid_b.iter()) {
+            *dst = b as c_char;
+        }
+        for (dst, &b) in raw.model_sha256.iter_mut().zip(sha_b.iter()) {
+            *dst = b as c_char;
+        }
+        raw.tau_gaze = self.tau_gaze;
+        raw.tau_delta_3_2 = self.tau_delta_3_2;
+        raw.tau_wpk_mounted = self.tau_wpk_mounted;
+        raw.tau_void = self.tau_void;
+        raw.ema_alpha = self.ema_alpha;
+        raw.hub_lambda = self.hub_lambda;
+        let rc = unsafe { sys::fovea_kv_save_pack_cal_toml(path_c.as_ptr(), &raw) };
+        if rc != 0 {
+            return Err(FoveaKvError {
+                status: Status::from(rc),
+                message: "Cannot save pack calibration TOML".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub struct FoveaCompass {
+    handle: *mut sys::fovea_kv_compass_handle,
+    hidden_dim: usize,
+    proj_dim: usize,
+    max_landmarks: usize,
+}
+
+impl FoveaCompass {
+    pub fn abi_version() -> u32 {
+        unsafe { sys::fovea_kv_compass_abi_version() }
+    }
+
+    pub fn cuda_compiled() -> bool {
+        unsafe { sys::fovea_kv_compass_cuda_compiled() != 0 }
+    }
+
+    fn last_err() -> String {
+        unsafe {
+            let p = sys::fovea_kv_compass_last_error();
+            if p.is_null() {
+                "unknown compass error".to_owned()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    fn check(rc: i32) -> Result<(), BackendError> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(BackendError {
+                code: rc,
+                message: Self::last_err(),
+            })
+        }
+    }
+
+    pub fn new(
+        hidden_dim: usize,
+        proj_dim: usize,
+        max_landmarks: usize,
+        top_k: usize,
+    ) -> Result<Self, BackendError> {
+        let h = unsafe {
+            sys::fovea_kv_compass_create(
+                hidden_dim as i32,
+                proj_dim as i32,
+                max_landmarks as i32,
+                top_k as i32,
+            )
+        };
+        if h.is_null() {
+            return Err(BackendError {
+                code: -1,
+                message: Self::last_err(),
+            });
+        }
+        Ok(Self {
+            handle: h,
+            hidden_dim,
+            proj_dim,
+            max_landmarks,
+        })
+    }
+
+    pub fn load_wpk_f16(
+        &mut self,
+        wpk_f16: &[u16],
+        bias_f32: Option<&[f32]>,
+    ) -> Result<(), BackendError> {
+        if wpk_f16.len() != self.proj_dim * self.hidden_dim {
+            return Err(BackendError {
+                code: -1,
+                message: "wpk_f16 length mismatch".to_owned(),
+            });
+        }
+        let bias_ptr = match bias_f32 {
+            Some(b) => {
+                if b.len() != self.proj_dim {
+                    return Err(BackendError {
+                        code: -1,
+                        message: "bias_f32 length mismatch".to_owned(),
+                    });
+                }
+                b.as_ptr()
+            }
+            None => ptr::null(),
+        };
+        Self::check(unsafe {
+            sys::fovea_kv_compass_load_wpk_f16(self.handle, wpk_f16.as_ptr(), bias_ptr)
+        })
+    }
+
+    pub fn upload_landmarks_f16(
+        &mut self,
+        l_unit_f16: &[u16],
+        ids: &[u32],
+        kinds: &[u8],
+    ) -> Result<(), BackendError> {
+        let count = ids.len();
+        if count > self.max_landmarks
+            || kinds.len() != count
+            || l_unit_f16.len() != count * self.proj_dim
+        {
+            return Err(BackendError {
+                code: -1,
+                message: "landmark upload slice length mismatch".to_owned(),
+            });
+        }
+        let l_ptr = if count == 0 { ptr::null() } else { l_unit_f16.as_ptr() };
+        let id_ptr = if count == 0 { ptr::null() } else { ids.as_ptr() };
+        let k_ptr = if count == 0 { ptr::null() } else { kinds.as_ptr() };
+        Self::check(unsafe {
+            sys::fovea_kv_compass_upload_landmarks_f16(
+                self.handle,
+                count as i32,
+                l_ptr,
+                id_ptr,
+                k_ptr,
+            )
+        })
+    }
+
+    pub fn update_slot_f16(
+        &mut self,
+        slot: usize,
+        id: u32,
+        kind: u8,
+        vec_unit_f16: &[u16],
+    ) -> Result<(), BackendError> {
+        if vec_unit_f16.len() != self.proj_dim {
+            return Err(BackendError {
+                code: -1,
+                message: "slot vector length mismatch".to_owned(),
+            });
+        }
+        Self::check(unsafe {
+            sys::fovea_kv_compass_update_slot_f16(
+                self.handle,
+                slot as i32,
+                id,
+                kind,
+                vec_unit_f16.as_ptr(),
+            )
+        })
+    }
+
+    pub fn set_ema(&mut self, alpha: f32) -> Result<(), BackendError> {
+        Self::check(unsafe { sys::fovea_kv_compass_set_ema(self.handle, alpha) })
+    }
+
+    pub fn reset_ema(&mut self) -> Result<(), BackendError> {
+        Self::check(unsafe { sys::fovea_kv_compass_reset_ema(self.handle, ptr::null_mut()) })
+    }
+
+    pub fn upload_hub_bias_f32(
+        &mut self,
+        hub_bias: &[f32],
+        lambda_hub: f32,
+    ) -> Result<(), BackendError> {
+        let ptr = if hub_bias.is_empty() { ptr::null() } else { hub_bias.as_ptr() };
+        Self::check(unsafe {
+            sys::fovea_kv_compass_upload_hub_bias_f32(
+                self.handle,
+                hub_bias.len() as i32,
+                ptr,
+                lambda_hub,
+            )
+        })
+    }
+
+    pub fn set_hub_lambda(&mut self, lambda_hub: f32) -> Result<(), BackendError> {
+        Self::check(unsafe { sys::fovea_kv_compass_set_hub_lambda(self.handle, lambda_hub) })
+    }
+
+    pub fn eval_host(
+        &mut self,
+        hidden_f32: &[f32],
+        n_rows: usize,
+        pool_mode: i32,
+    ) -> Result<CompassHit, BackendError> {
+        if n_rows == 0 || hidden_f32.len() < n_rows * self.hidden_dim {
+            return Err(BackendError {
+                code: -1,
+                message: "hidden_f32 shorter than n_rows * hidden_dim".to_owned(),
+            });
+        }
+        let mut hit = unsafe { std::mem::zeroed::<CompassHit>() };
+        Self::check(unsafe {
+            sys::fovea_kv_compass_eval_host(
+                self.handle,
+                hidden_f32.as_ptr(),
+                n_rows as i32,
+                pool_mode,
+                &mut hit,
+            )
+        })?;
+        Ok(hit)
+    }
+
+    pub fn copy_last_z(&self) -> Result<Vec<f32>, BackendError> {
+        let mut out = vec![0.0f32; self.proj_dim];
+        Self::check(unsafe { sys::fovea_kv_compass_copy_last_z_f32(self.handle, out.as_mut_ptr()) })?;
+        Ok(out)
+    }
+}
+
+impl Drop for FoveaCompass {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sys::fovea_kv_compass_destroy(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+impl FoveaKv {
+    pub fn set_clock_policy(&mut self, policy: &ClockPolicy) -> Result<(), BackendError> {
+        let raw = sys::fovea_kv_clock_policy_t {
+            mode: policy.mode as c_int,
+            total_loops: policy.total_loops,
+            cond_k: policy.cond_k,
+            land_at_loop: policy.land_at_loop,
+        };
+        self.check_backend(unsafe { sys::fovea_kv_set_clock_policy(self.handle, &raw) })
+    }
+
+    pub fn read_loop_gaze(&self, loop_idx: i32) -> Result<LoopGaze, BackendError> {
+        let mut out = LoopGaze::default();
+        self.check_backend(unsafe { sys::fovea_kv_read_loop_gaze(self.handle, loop_idx, &mut out) })?;
+        Ok(out)
+    }
+
+    /// Attach a `FoveaCompass` to observe `l_out-<tap_layer>`.
+    /// Caller must keep `compass` alive until `detach_compass()` or `Drop` of `self`.
+    pub fn attach_compass(
+        &mut self,
+        compass: &mut FoveaCompass,
+        tap_layer: i32,
+        pool_mode: i32,
+        sync_mode: i32,
+    ) -> Result<(), BackendError> {
+        self.check_backend(unsafe {
+            sys::fovea_kv_attach_compass(
+                self.handle,
+                compass.handle,
+                tap_layer,
+                pool_mode,
+                sync_mode,
+            )
+        })
+    }
+
+    pub fn detach_compass(&mut self) -> Result<(), BackendError> {
+        self.check_backend(unsafe { sys::fovea_kv_detach_compass(self.handle) })
+    }
+
+    pub fn last_compass_hit(&mut self) -> Result<CompassHit, BackendError> {
+        let mut hit = unsafe { std::mem::zeroed::<CompassHit>() };
+        self.check_backend(unsafe { sys::fovea_kv_last_compass_hit(self.handle, &mut hit) })?;
+        Ok(hit)
     }
 }
