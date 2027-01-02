@@ -222,7 +222,7 @@ int main() {
     CHECK(fovea_kv_compass_set_hub_lambda(c, std::numeric_limits<float>::infinity()) == FOVEA_KV_COMPASS_ERR_ARG);
 
     /* Upload hub_bias with huge 0.5f on ALL slots (ACTION, MOUNTED, TOPIC, DISTRACTOR, EMPTY).
-     * Astra Fix #1: ACTION, MOUNTED, and DISTRACTOR must remain COMPLETELY unaffected! */
+     * Verify TOPIC-only CSLS hub_bias is ignored on non-TOPIC slots (ACTION, MOUNTED, DISTRACTOR). */
     const std::vector<float> h_e0 = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     CHECK(fovea_kv_compass_eval_host(c, h_e0.data(), 1, FOVEA_KV_COMPASS_POOL_LAST_ROW, &hit) ==
           FOVEA_KV_COMPASS_OK);

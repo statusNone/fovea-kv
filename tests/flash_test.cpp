@@ -3,6 +3,7 @@
 #include "fovea_kv.h"
 #include "../src/parity_reference.h"
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <string>
 
@@ -41,7 +42,10 @@ struct Trial {
 // The reference installs its own independent key-shift callback.
 extern "C" llama_context *llama_init_from_model(llama_model *model, llama_context_params cp) {
     static auto next = reinterpret_cast<decltype(&llama_init_from_model)>(dlsym(RTLD_NEXT, "llama_init_from_model"));
-    if (!next) std::abort();
+    if (!next) {
+        std::fprintf(stderr, "missing symbol: llama_init_from_model\n");
+        std::_Exit(1);
+    }
     if (cp.cb_eval && cp.cb_eval_user_data != nullptr && (!original_data || cp.cb_eval == original_cb)) {
         original_cb = cp.cb_eval;
         original_data = cp.cb_eval_user_data;

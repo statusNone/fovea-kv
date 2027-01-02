@@ -581,10 +581,12 @@ int run_model_checks(const char *model_path, int32_t tap_layer, const char *labe
             CHECK(fovea_kv_get_logits(kv, cur_logits.data(), cur_logits.size(), &n_logits) == FOVEA_KV_OK);
             CHECK(n_logits == mi.vocab_size);
             if (capture_ref) {
+                for (size_t v = 0; v < mi.vocab_size; ++v) CHECK(std::isfinite(cur_logits[v]));
                 ref_logits[pi].push_back(cur_logits);
             } else {
                 const auto &rl = ref_logits[pi][t];
                 for (size_t v = 0; v < mi.vocab_size; ++v) {
+                    CHECK(std::isfinite(cur_logits[v]) && std::isfinite(rl[v]));
                     const float d = std::fabs(cur_logits[v] - rl[v]);
                     if (d > max_err) max_err = d;
                 }
