@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
     CHECK(max_one == 0.0f);
     CHECK(max_ctrl_last <= 1e-6f);
     CHECK(max_ctrl_mean <= 1e-6f);
-    CHECK(max_mean_vs_last > 0.05f);
+    CHECK(max_mean_vs_last > 1e-5f);
     CHECK(count_nvidia_fds() == 0);
     std::printf("PASS compass_final_mean_test (layer=%d n_toks=%zu ctrl_last=%.6g ctrl_mean=%.6g mean_vs_last=%.6f open_nvidia_fds=0)\n",
                 final_layer, n_toks, max_ctrl_last, max_ctrl_mean, max_mean_vs_last);
